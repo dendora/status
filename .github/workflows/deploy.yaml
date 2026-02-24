@@ -18,16 +18,19 @@ jobs:
       - name: Install dependencies
         run: npm install
 
-      - name: Set deploy timestamp
-        id: timestamp
-        run: echo "value=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+      - name: Set deploy metadata
+        id: meta
+        run: |
+          echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+          echo "revision=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - name: Deploy to Cloudflare
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy --define DEPLOY_TIMESTAMP:"'${{ steps.timestamp.outputs.value }}'"
+          command: deploy --define APP_VERSION:"'${{ steps.meta.outputs.version }}'" --define GIT_REVISION:"'${{ steps.meta.outputs.revision }}'" --define DEPLOY_TIMESTAMP:"'${{ steps.meta.outputs.timestamp }}'"
           secrets: |
             HEARTBEAT_SECRET
         env:

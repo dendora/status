@@ -10,14 +10,13 @@ binding = "HEARTBEAT_KV"
 id = "ecb031f15d0d4ac0ba386e866e98b536"
 
 [define]
-APP_VERSION = "'1.0.0'"
-# DEPLOY_TIMESTAMP is injected at deploy time via --define flag
+# APP_VERSION and DEPLOY_TIMESTAMP are injected at deploy time via --define flags
 
 [vars]
 MAX_HISTORY = "50"
 STALE_THRESHOLD_MINUTES = "60"
 DASHBOARD_TITLE = "Status Dashboard"
-FOOTER_TEXT = "Dendora"
+FOOTER_TEXT = "Dendora Status"
 FOOTER_URL  = "https://dendora.hu"
 
 [[routes]]

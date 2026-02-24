@@ -18,6 +18,7 @@
 
 declare const APP_VERSION: string
 declare const DEPLOY_TIMESTAMP: string
+declare const GIT_REVISION: string
 
 export interface Env {
   HEARTBEAT_KV: KVNamespace
@@ -68,7 +69,7 @@ export default {
     }
 
     if (path === '/version') {
-      return json({ version: APP_VERSION, deployedAt: DEPLOY_TIMESTAMP })
+      return json({ version: APP_VERSION, revision: GIT_REVISION, deployedAt: DEPLOY_TIMESTAMP })
     }
 
     if (path.startsWith('/api/')) {
@@ -493,6 +494,7 @@ function html(body: string, status = 200): Response {
     footer { margin-top: 2rem; text-align: center; color: #64748b; font-size: 0.8125rem; }
     footer a { color: #60a5fa; text-decoration: none; }
     footer a:hover { text-decoration: underline; }
+    footer .version { color: #475569; }
     @media (max-width: 640px) { .container { padding: 1rem; } h1 { font-size: 1.25rem; } }
   </style>
 </head>
@@ -547,9 +549,23 @@ function titleCase(s: string): string {
 function buildFooter(env: Env): string {
   const text = env.FOOTER_TEXT
   const url = env.FOOTER_URL
-  if (!text) return ''
-  if (url) {
-    return `<footer><a href="${esc(url)}">${esc(text)}</a></footer>`
-  }
-  return `<footer>${esc(text)}</footer>`
+
+  const versionParts: string[] = []
+  if (typeof APP_VERSION !== 'undefined' && APP_VERSION) versionParts.push(`v${esc(APP_VERSION)}`)
+  if (typeof GIT_REVISION !== 'undefined' && GIT_REVISION) versionParts.push(`<code>${esc(GIT_REVISION)}</code>`)
+  if (typeof DEPLOY_TIMESTAMP !== 'undefined' && DEPLOY_TIMESTAMP) versionParts.push(esc(DEPLOY_TIMESTAMP))
+  const versionInfo = versionParts.length
+    ? `<span class="version">${versionParts.join(' · ')}</span>`
+    : ''
+
+  const linkHtml = text
+    ? url
+      ? `<a href="${esc(url)}">${esc(text)}</a>`
+      : esc(text)
+    : ''
+
+  if (!linkHtml && !versionInfo) return ''
+
+  const separator = linkHtml && versionInfo ? ' · ' : ''
+  return `<footer>${linkHtml}${separator}${versionInfo}</footer>`
 }

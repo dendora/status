@@ -23,6 +23,7 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy --define DEPLOY_TIMESTAMP:"\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
           secrets: |
             HEARTBEAT_SECRET
         env:

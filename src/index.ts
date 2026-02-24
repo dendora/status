@@ -11,9 +11,13 @@
  *   GET  /api/:app/status     — JSON status for an app
  *   GET  /api/:app/history    — JSON history for an app
  *   GET  /api/apps            — JSON list of all registered apps
+ *   GET  /version             — Worker version info
  *   GET  /:app                — HTML status page for an app
  *   GET  /                    — HTML dashboard (all apps)
  */
+
+declare const APP_VERSION: string
+declare const DEPLOY_TIMESTAMP: string
 
 export interface Env {
   HEARTBEAT_KV: KVNamespace
@@ -61,6 +65,10 @@ export default {
 
     if (request.method === 'OPTIONS') {
       return new Response(null, { headers: corsHeaders() })
+    }
+
+    if (path === '/version') {
+      return json({ version: APP_VERSION, deployedAt: DEPLOY_TIMESTAMP })
     }
 
     if (path.startsWith('/api/')) {

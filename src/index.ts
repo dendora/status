@@ -120,10 +120,13 @@ async function handleApi(request: Request, env: Env, path: string): Promise<Resp
 }
 
 async function handleHeartbeat(request: Request, env: Env, appName: string): Promise<Response> {
-  // Auth check
+  // Auth check — HEARTBEAT_SECRET supports comma-separated values so each app can use its own
   const secret = request.headers.get('X-Heartbeat-Secret')
-  if (env.HEARTBEAT_SECRET && secret !== env.HEARTBEAT_SECRET) {
-    return json({ error: 'Unauthorized' }, 401)
+  if (env.HEARTBEAT_SECRET) {
+    const validSecrets = env.HEARTBEAT_SECRET.split(',').map((s) => s.trim()).filter(Boolean)
+    if (!secret || !validSecrets.includes(secret)) {
+      return json({ error: 'Unauthorized' }, 401)
+    }
   }
 
   let payload: HeartbeatPayload

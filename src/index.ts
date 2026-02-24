@@ -337,12 +337,21 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
       return json({ tokens: index })
     }
 
-    // POST /admin/api/tokens — create a new token
+    // POST /admin/api/tokens — create or import a token
     if (path === '/admin/api/tokens' && request.method === 'POST') {
-      const body = await request.json() as { name?: string }
+      const body = await request.json() as { name?: string; token?: string }
       const name = body.name?.trim() || 'unnamed'
-      const token = generateToken()
+      const token = body.token?.trim() || generateToken()
+      const imported = !!body.token?.trim()
       const now = new Date().toISOString()
+
+      // Check for duplicate if importing
+      if (imported) {
+        const existing = await env.HEARTBEAT_KV.get(kvKeys.token(token))
+        if (existing) {
+          return json({ error: 'Token already exists' }, 409)
+        }
+      }
 
       // Store token for O(1) auth lookup
       await env.HEARTBEAT_KV.put(kvKeys.token(token), JSON.stringify({ name, createdAt: now } as TokenEntry))
@@ -352,7 +361,7 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
       index.push({ id: token, name, prefix: token.slice(0, 10) + '...', createdAt: now })
       await saveTokenIndex(env, index)
 
-      return json({ token, name, createdAt: now }, 201)
+      return json({ token, name, createdAt: now, imported }, 201)
     }
 
     // DELETE /admin/api/tokens/:id
@@ -402,18 +411,36 @@ async function handleAdminPage(env: Env): Promise<Response> {
       </header>
 
       <section>
-        <h2>Create Token</h2>
-        <form id="create-form" class="token-form">
-          <input type="text" id="token-name" placeholder="Token name (e.g. foundrypulse)" class="input" required>
-          <button type="submit" class="btn">Create</button>
-        </form>
-        <div id="new-token-result" class="new-token" style="display:none">
-          <p>Token created! Copy it now &mdash; it won't be shown again:</p>
-          <div class="token-copy-row">
-            <code id="new-token-value" class="token-display" onclick="copyToken()" title="Click to copy"></code>
-            <button class="btn btn-copy" onclick="copyToken()" id="copy-btn">Copy</button>
+        <div class="tabs">
+          <button class="tab active" data-tab="create" onclick="switchTab('create')">Create Token</button>
+          <button class="tab" data-tab="import" onclick="switchTab('import')">Import Legacy Token</button>
+        </div>
+
+        <div id="tab-create" class="tab-panel active">
+          <form id="create-form" class="token-form">
+            <input type="text" id="token-name" placeholder="Token name (e.g. foundrypulse)" class="input" required>
+            <button type="submit" class="btn">Create</button>
+          </form>
+          <div id="new-token-result" class="new-token" style="display:none">
+            <p>Token created! Copy it now &mdash; it won't be shown again:</p>
+            <div class="token-copy-row">
+              <code id="new-token-value" class="token-display" onclick="copyToken()" title="Click to copy"></code>
+              <button class="btn btn-copy" onclick="copyToken()" id="copy-btn">Copy</button>
+            </div>
+            <p id="copy-feedback" class="copy-feedback" style="display:none">Copied!</p>
           </div>
-          <p id="copy-feedback" class="copy-feedback" style="display:none">Copied!</p>
+        </div>
+
+        <div id="tab-import" class="tab-panel">
+          <p class="section-desc">Paste an existing token/secret to register it.</p>
+          <form id="import-form" class="token-form">
+            <input type="text" id="import-name" placeholder="Token name" class="input" required>
+            <input type="text" id="import-token" placeholder="Paste existing token" class="input" required>
+            <button type="submit" class="btn btn-import">Import</button>
+          </form>
+          <div id="import-result" class="import-result" style="display:none">
+            <p id="import-message"></p>
+          </div>
         </div>
       </section>
 
@@ -427,9 +454,9 @@ async function handleAdminPage(env: Env): Promise<Response> {
     </div>
 
     <style>
-      .token-form { display: flex; gap: 0.75rem; }
-      .input { background: #0f172a; border: 1px solid #334155; color: #e2e8f0; padding: 0.5rem 0.75rem; border-radius: 0.5rem; font-size: 0.875rem; flex: 1; }
-      .input:focus { outline: none; border-color: #60a5fa; }
+      .token-form { display: flex; gap: 0.75rem; flex-wrap: wrap; }
+      .input { background: #0f172a; border: 1px solid #334155; color: #e2e8f0; padding: 0.5rem 0.75rem; border-radius: 0.5rem; font-size: 0.875rem; flex: 1; min-width: 0; }
+      .input:focus { outline: none; border-color: #60a5fa; box-shadow: 0 0 0 2px rgba(96,165,250,0.2); }
       .btn { background: #2563eb; color: #fff; border: none; padding: 0.5rem 1.25rem; border-radius: 0.5rem; font-size: 0.875rem; font-weight: 600; cursor: pointer; white-space: nowrap; }
       .btn:hover { background: #1d4ed8; }
       .btn-danger { background: #dc2626; }
@@ -443,6 +470,20 @@ async function handleAdminPage(env: Env): Promise<Response> {
       .btn-copy { background: #166534; flex-shrink: 0; }
       .btn-copy:hover { background: #15803d; }
       .copy-feedback { color: #86efac; font-size: 0.8125rem; margin-top: 0.5rem; }
+      .tabs { display: flex; gap: 0; border-bottom: 1px solid #334155; margin-bottom: 1.25rem; }
+      .tab { background: none; border: none; color: #94a3b8; font-size: 0.875rem; font-weight: 600; padding: 0.625rem 1rem; cursor: pointer; border-bottom: 2px solid transparent; transition: color 0.2s, border-color 0.2s; }
+      .tab:hover { color: #e2e8f0; }
+      .tab.active { color: #60a5fa; border-bottom-color: #60a5fa; }
+      .tab-panel { display: none; }
+      .tab-panel.active { display: block; }
+      .section-desc { color: #94a3b8; font-size: 0.8125rem; margin-bottom: 0.75rem; }
+      .btn-import { background: #7c3aed; }
+      .btn-import:hover { background: #6d28d9; }
+      .import-result { border-radius: 0.75rem; padding: 1rem; margin-top: 1rem; }
+      .import-result.success { background: #14532d; border: 1px solid #22c55e; }
+      .import-result.success p { color: #86efac; font-size: 0.875rem; }
+      .import-result.error { background: #450a0a; border: 1px solid #ef4444; }
+      .import-result.error p { color: #fca5a5; font-size: 0.875rem; }
       .token-row { display: flex; justify-content: space-between; align-items: center; padding: 0.75rem 0; border-bottom: 1px solid #334155; }
       .token-row:last-child { border-bottom: none; }
       .token-info { display: flex; flex-direction: column; gap: 0.25rem; }
@@ -500,11 +541,45 @@ async function handleAdminPage(env: Env): Promise<Response> {
         }
       });
 
+      document.getElementById('import-form').addEventListener('submit', async function(e) {
+        e.preventDefault();
+        var nameInput = document.getElementById('import-name');
+        var tokenInput = document.getElementById('import-token');
+        var name = nameInput.value.trim();
+        var token = tokenInput.value.trim();
+        if (!name || !token) return;
+
+        var resultDiv = document.getElementById('import-result');
+        var msgEl = document.getElementById('import-message');
+
+        var data = await api('POST', '/admin/api/tokens', { name: name, token: token });
+        if (data.error) {
+          resultDiv.className = 'import-result error';
+          msgEl.textContent = data.error;
+          resultDiv.style.display = 'block';
+        } else {
+          resultDiv.className = 'import-result success';
+          msgEl.textContent = 'Token "' + name + '" imported successfully!';
+          resultDiv.style.display = 'block';
+          nameInput.value = '';
+          tokenInput.value = '';
+          loadTokens();
+          setTimeout(function() { resultDiv.style.display = 'none'; }, 3000);
+        }
+      });
+
       async function deleteToken(id, name) {
         if (!confirm('Delete token "' + name + '"? Apps using it will lose access.')) return;
         await api('DELETE', '/admin/api/tokens/' + encodeURIComponent(id));
         document.getElementById('new-token-result').style.display = 'none';
         loadTokens();
+      }
+
+      function switchTab(tab) {
+        document.querySelectorAll('.tab').forEach(function(t) { t.classList.remove('active'); });
+        document.querySelectorAll('.tab-panel').forEach(function(p) { p.classList.remove('active'); });
+        document.querySelector('.tab[data-tab="' + tab + '"]').classList.add('active');
+        document.getElementById('tab-' + tab).classList.add('active');
       }
 
       function copyToken() {
@@ -532,28 +607,39 @@ async function handleDashboard(env: Env): Promise<Response> {
   if (apps.length === 0) {
     appCards = '<p class="empty">No apps registered yet. Send your first heartbeat!</p>'
   } else {
+    // Collect app data for sorting
+    const appEntries: { name: string; stored: StoredHeartbeat; statusClass: string; statusLabel: string; age: number }[] = []
+
     for (const app of apps) {
       const data = await env.HEARTBEAT_KV.get(kvKeys.latest(app))
       if (data) {
         const stored: StoredHeartbeat = JSON.parse(data)
         const age = Date.now() - new Date(stored.receivedAt).getTime()
         const isStale = age > staleMinutes * 60 * 1000
-        const agoText = formatAge(age)
-
-        // Check for database status if present in payload
         const dbStatus = (stored.payload as Record<string, any>).database?.status
         const hasDbError = dbStatus === 'error'
-
         const statusClass = hasDbError ? 'error' : isStale ? 'stale' : 'healthy'
         const statusLabel = hasDbError ? 'Error' : isStale ? 'Stale' : 'Healthy'
+        appEntries.push({ name: app, stored, statusClass, statusLabel, age })
+      }
+    }
 
-        // Extract uptime if present
-        const uptimeFormatted = (stored.payload as Record<string, any>).server?.uptimeFormatted || ''
+    // Sort: errors first, then stale, then healthy; alphabetical within each group
+    const statusOrder: Record<string, number> = { error: 0, stale: 1, healthy: 2 }
+    appEntries.sort((a, b) => {
+      const orderDiff = (statusOrder[a.statusClass] ?? 3) - (statusOrder[b.statusClass] ?? 3)
+      if (orderDiff !== 0) return orderDiff
+      return a.name.localeCompare(b.name)
+    })
+
+    for (const { name, stored, statusClass, statusLabel, age } of appEntries) {
+      const agoText = formatAge(age)
+      const uptimeFormatted = (stored.payload as Record<string, any>).server?.uptimeFormatted || ''
 
         appCards += `
-          <a href="/${esc(app)}" class="card ${statusClass}">
+          <a href="/${esc(name)}" class="card ${statusClass}">
             <div class="card-header">
-              <span class="app-name">${esc(app)}</span>
+              <span class="app-name">${esc(name)}</span>
               <span class="badge ${statusClass}">${statusLabel}</span>
             </div>
             <div class="card-body">
@@ -562,7 +648,6 @@ async function handleDashboard(env: Env): Promise<Response> {
               <div class="info-row"><span class="label">Last seen</span><span class="value">${agoText} ago</span></div>
             </div>
           </a>`
-      }
     }
   }
 
@@ -571,6 +656,7 @@ async function handleDashboard(env: Env): Promise<Response> {
   return html(`
     <div class="container">
       <header>
+        <a href="/admin" class="admin-link" title="Admin">&#9881;</a>
         <h1>📡 ${esc(title)}</h1>
       </header>
       <div class="grid">${appCards}</div>
@@ -624,6 +710,7 @@ async function handleAppPage(env: Env, appName: string): Promise<Response> {
     <div class="container">
       <a href="/" class="back">← Dashboard</a>
       <header>
+        <a href="/admin" class="admin-link" title="Admin">&#9881;</a>
         <h1>📡 ${esc(appName)} <span class="badge ${statusClass}">${statusLabel}</span></h1>
       </header>
       <div class="sections">
@@ -767,17 +854,19 @@ function html(body: string, status = 200): Response {
   <title>Status</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #0f172a; color: #e2e8f0; min-height: 100vh; }
-    .container { max-width: 900px; margin: 0 auto; padding: 2rem 1.5rem; }
-    header { margin-bottom: 2rem; }
-    h1 { font-size: 1.75rem; font-weight: 700; display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #0f172a; color: #e2e8f0; min-height: 100vh; display: flex; flex-direction: column; align-items: center; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+    .container { max-width: 900px; width: 100%; margin: 0 auto; padding: 2.5rem 1.5rem; }
+    header { margin-bottom: 2rem; text-align: center; position: relative; }
+    h1 { font-size: 1.75rem; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 0.75rem; flex-wrap: wrap; }
+    .admin-link { position: absolute; top: 0; right: 0; color: #475569; text-decoration: none; font-size: 1.25rem; line-height: 1; transition: color 0.2s; }
+    .admin-link:hover { color: #94a3b8; }
     .subtitle { color: #94a3b8; margin-top: 0.25rem; }
     h2 { font-size: 0.875rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: #94a3b8; margin-bottom: 0.75rem; }
     .back { color: #60a5fa; text-decoration: none; font-size: 0.875rem; display: inline-block; margin-bottom: 1rem; }
     .back:hover { text-decoration: underline; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 1rem; }
-    .card { display: block; background: #1e293b; border: 1px solid #334155; border-radius: 0.75rem; padding: 1.25rem; text-decoration: none; color: inherit; transition: border-color 0.2s, transform 0.2s; }
-    .card:hover { border-color: #60a5fa; transform: translateY(-2px); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 1rem; }
+    .card { display: block; background: #1e293b; border: 1px solid #334155; border-radius: 0.75rem; padding: 1.25rem; text-decoration: none; color: inherit; transition: border-color 0.2s, transform 0.2s, box-shadow 0.2s; }
+    .card:hover { border-color: #60a5fa; transform: translateY(-2px); box-shadow: 0 4px 12px rgba(0,0,0,0.3); }
     .card.error { border-left: 3px solid #ef4444; }
     .card.stale { border-left: 3px solid #f59e0b; }
     .card.healthy { border-left: 3px solid #22c55e; }
@@ -793,17 +882,23 @@ function html(body: string, status = 200): Response {
     .sections { display: grid; gap: 1.5rem; }
     section { background: #1e293b; border: 1px solid #334155; border-radius: 0.75rem; padding: 1.25rem; }
     table { width: 100%; border-collapse: collapse; }
-    td { padding: 0.375rem 0; font-size: 0.875rem; border-bottom: 1px solid #334155; }
+    td { padding: 0.5rem 0; font-size: 0.875rem; border-bottom: 1px solid #334155; }
     td:first-child { color: #94a3b8; width: 40%; }
     td:last-child { font-weight: 500; }
     tr:last-child td { border-bottom: none; }
     code { background: #334155; padding: 0.125rem 0.375rem; border-radius: 0.25rem; font-size: 0.8125rem; }
-    .empty { color: #94a3b8; text-align: center; padding: 3rem; }
-    footer { margin-top: 2rem; text-align: center; color: #64748b; font-size: 0.8125rem; }
+    .empty { color: #94a3b8; text-align: center; padding: 3rem; grid-column: 1 / -1; }
+    footer { margin-top: 2.5rem; padding-top: 1.5rem; border-top: 1px solid #1e293b; text-align: center; color: #64748b; font-size: 0.8125rem; line-height: 1.75; }
     footer a { color: #60a5fa; text-decoration: none; }
     footer a:hover { text-decoration: underline; }
-    footer .version { color: #475569; }
-    @media (max-width: 640px) { .container { padding: 1rem; } h1 { font-size: 1.25rem; } }
+    footer .version { color: #475569; font-size: 0.75rem; }
+    @media (max-width: 640px) {
+      .container { padding: 1.25rem 1rem; }
+      h1 { font-size: 1.25rem; }
+      .grid { grid-template-columns: 1fr; }
+      table { font-size: 0.8125rem; }
+      td:first-child { width: 35%; }
+    }
   </style>
 </head>
 <body>${body}</body>
@@ -862,18 +957,17 @@ function buildFooter(env: Env): string {
   if (typeof APP_VERSION !== 'undefined' && APP_VERSION) versionParts.push(`v${esc(APP_VERSION)}`)
   if (typeof GIT_REVISION !== 'undefined' && GIT_REVISION) versionParts.push(`<code>${esc(GIT_REVISION)}</code>`)
   if (typeof DEPLOY_TIMESTAMP !== 'undefined' && DEPLOY_TIMESTAMP) versionParts.push(esc(DEPLOY_TIMESTAMP))
-  const versionInfo = versionParts.length
-    ? `<span class="version">${versionParts.join(' · ')}</span>`
+  const versionLine = versionParts.length
+    ? `<div class="version">${versionParts.join(' · ')}</div>`
     : ''
 
-  const linkHtml = text
+  const copyrightLine = text
     ? url
-      ? `<a href="${esc(url)}">${esc(text)}</a>`
-      : esc(text)
+      ? `<div><a href="${esc(url)}">${esc(text)}</a></div>`
+      : `<div>${esc(text)}</div>`
     : ''
 
-  if (!linkHtml && !versionInfo) return ''
+  if (!versionLine && !copyrightLine) return ''
 
-  const separator = linkHtml && versionInfo ? ' · ' : ''
-  return `<footer>${linkHtml}${separator}${versionInfo}</footer>`
+  return `<footer>${versionLine}${copyrightLine}</footer>`
 }

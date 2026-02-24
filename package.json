@@ -5,7 +5,9 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "VERSION=$(node -p \"require('./package.json').version\") && TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ) && REVISION=$(git rev-parse --short HEAD) && wrangler deploy --define APP_VERSION:\"'$VERSION'\" --define GIT_REVISION:\"'$REVISION'\" --define DEPLOY_TIMESTAMP:\"'$TIMESTAMP'\"",
-    "tail": "wrangler tail"
+    "tail": "wrangler tail",
+    "seed": "./scripts/seed-kv.sh",
+    "nuke": "./scripts/nuke-kv.sh"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4",

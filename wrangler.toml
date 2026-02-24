@@ -13,13 +13,12 @@ id = "ecb031f15d0d4ac0ba386e866e98b536"
 MAX_HISTORY = "50"
 STALE_THRESHOLD_MINUTES = "60"
 DASHBOARD_TITLE = "Status Dashboard"
-# FOOTER_TEXT = "Acme Corp"
-# FOOTER_URL  = "https://example.com"
+FOOTER_TEXT = "Dendora"
+FOOTER_URL  = "https://dendora.hu"
 
-# Optional: custom domain
-# routes = [
-#   { pattern = "status.example.com", custom_domain = true }
-# ]
+routes = [
+  { pattern = "status.dendora.hu", custom_domain = true }
+]
 
 # Optional: shared secret (set via `wrangler secret put HEARTBEAT_SECRET`)
 # HEARTBEAT_SECRET is not listed here — use wrangler secrets for sensitive values

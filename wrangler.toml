@@ -16,7 +16,7 @@ DEPLOY_TIMESTAMP = "'unknown'"
 
 [vars]
 MAX_HISTORY = "50"
-STALE_THRESHOLD_MINUTES = "60"
+STALE_THRESHOLD_MINUTES = "15"
 DASHBOARD_TITLE = "Dendora Status Dashboard"
 FOOTER_TEXT = "© 2026 Dendora"
 FOOTER_URL  = "https://dendora.hu"

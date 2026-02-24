@@ -1,0 +1,25 @@
+name = "heartbeat-status"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+account_id = "1fdf8765193b637077421c8e9e090ea0"
+
+# KV namespace — create with: wrangler kv namespace create HEARTBEAT_KV
+# Then paste the id below
+[[kv_namespaces]]
+binding = "HEARTBEAT_KV"
+id = "ecb031f15d0d4ac0ba386e866e98b536"
+
+[vars]
+MAX_HISTORY = "50"
+STALE_THRESHOLD_MINUTES = "60"
+DASHBOARD_TITLE = "Status Dashboard"
+# FOOTER_TEXT = "Acme Corp"
+# FOOTER_URL  = "https://example.com"
+
+# Optional: custom domain
+# routes = [
+#   { pattern = "status.example.com", custom_domain = true }
+# ]
+
+# Optional: shared secret (set via `wrangler secret put HEARTBEAT_SECRET`)
+# HEARTBEAT_SECRET is not listed here — use wrangler secrets for sensitive values

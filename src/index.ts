@@ -128,6 +128,16 @@ function checkAdminAuth(request: Request, env: Env): boolean {
   }
 }
 
+// ─── Scanner / bot rejection ──────────────────────────────────────
+
+const SCANNER_PATTERN = /\.(php|xml|env|git|asp|aspx|cgi|sql|bak|config|ini|log|swp|yml|yaml|toml|DS_Store)|wp-(?:admin|includes|content|login)|xmlrpc|wlwmanifest|\.well-known\/security\.txt/i
+
+const ROBOTS_TXT = `User-agent: *
+Disallow: /api/
+Disallow: /admin/
+Allow: /
+`
+
 // ─── Entry point ──────────────────────────────────────────────────
 
 export default {
@@ -137,6 +147,16 @@ export default {
 
     if (request.method === 'OPTIONS') {
       return new Response(null, { headers: corsHeaders() })
+    }
+
+    // robots.txt
+    if (path === '/robots.txt') {
+      return new Response(ROBOTS_TXT, { headers: { 'Content-Type': 'text/plain' } })
+    }
+
+    // Reject common scanner/bot probes immediately
+    if (SCANNER_PATTERN.test(path)) {
+      return new Response(null, { status: 404 })
     }
 
     if (path === '/version') {
@@ -161,7 +181,7 @@ export default {
       return handleAppPage(env, appMatch[1])
     }
 
-    return new Response('Not Found', { status: 404 })
+    return new Response(null, { status: 404 })
   },
 }
 
@@ -900,6 +920,7 @@ function html(body: string, status = 200): Response {
     td:last-child { font-weight: 500; }
     tr:last-child td { border-bottom: none; }
     code { background: #334155; padding: 0.125rem 0.375rem; border-radius: 0.25rem; font-size: 0.8125rem; }
+    footer code { background: none; padding: 0; color: inherit; }
     .empty { color: #94a3b8; text-align: center; padding: 3rem; grid-column: 1 / -1; }
     footer { margin-top: 2.5rem; padding-top: 1.5rem; border-top: 1px solid #1e293b; text-align: center; color: #64748b; font-size: 0.8125rem; line-height: 1.75; }
     footer a { color: #60a5fa; text-decoration: none; }

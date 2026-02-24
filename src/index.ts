@@ -409,11 +409,15 @@ async function handleAdminPage(env: Env): Promise<Response> {
         </form>
         <div id="new-token-result" class="new-token" style="display:none">
           <p>Token created! Copy it now &mdash; it won't be shown again:</p>
-          <code id="new-token-value" class="token-display"></code>
+          <div class="token-copy-row">
+            <code id="new-token-value" class="token-display" onclick="copyToken()" title="Click to copy"></code>
+            <button class="btn btn-copy" onclick="copyToken()" id="copy-btn">Copy</button>
+          </div>
+          <p id="copy-feedback" class="copy-feedback" style="display:none">Copied!</p>
         </div>
       </section>
 
-      <section>
+      <section style="margin-top: 1.5rem">
         <h2>Active Tokens</h2>
         <div id="token-list">
           <p class="empty">Loading...</p>
@@ -433,7 +437,12 @@ async function handleAdminPage(env: Env): Promise<Response> {
       .btn-sm { padding: 0.25rem 0.75rem; font-size: 0.8125rem; }
       .new-token { background: #14532d; border: 1px solid #22c55e; border-radius: 0.75rem; padding: 1rem; margin-top: 1rem; }
       .new-token p { margin-bottom: 0.5rem; color: #86efac; font-size: 0.875rem; }
-      .token-display { display: block; word-break: break-all; font-size: 0.9375rem; padding: 0.5rem; background: #0f172a; border-radius: 0.375rem; user-select: all; cursor: pointer; }
+      .token-display { display: block; word-break: break-all; font-size: 0.9375rem; padding: 0.5rem; background: #0f172a; border-radius: 0.375rem; user-select: all; cursor: pointer; flex: 1; }
+      .token-display:hover { background: #1e293b; }
+      .token-copy-row { display: flex; gap: 0.5rem; align-items: stretch; }
+      .btn-copy { background: #166534; flex-shrink: 0; }
+      .btn-copy:hover { background: #15803d; }
+      .copy-feedback { color: #86efac; font-size: 0.8125rem; margin-top: 0.5rem; }
       .token-row { display: flex; justify-content: space-between; align-items: center; padding: 0.75rem 0; border-bottom: 1px solid #334155; }
       .token-row:last-child { border-bottom: none; }
       .token-info { display: flex; flex-direction: column; gap: 0.25rem; }
@@ -496,6 +505,17 @@ async function handleAdminPage(env: Env): Promise<Response> {
         await api('DELETE', '/admin/api/tokens/' + encodeURIComponent(id));
         document.getElementById('new-token-result').style.display = 'none';
         loadTokens();
+      }
+
+      function copyToken() {
+        var token = document.getElementById('new-token-value').textContent;
+        navigator.clipboard.writeText(token).then(function() {
+          var fb = document.getElementById('copy-feedback');
+          var btn = document.getElementById('copy-btn');
+          fb.style.display = 'block';
+          btn.textContent = 'Copied!';
+          setTimeout(function() { fb.style.display = 'none'; btn.textContent = 'Copy'; }, 2000);
+        });
       }
 
       loadTokens();

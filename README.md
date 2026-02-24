@@ -15,11 +15,13 @@ wrangler kv namespace create HEARTBEAT_KV
 
 # 3. Paste the KV id into wrangler.toml
 
-# 4. (Optional) Set a shared secret
-wrangler secret put HEARTBEAT_SECRET
+# 4. Set admin password
+wrangler secret put ADMIN_PASSWORD
 
 # 5. Deploy
 npm run deploy
+
+# 6. Create tokens via admin UI at https://your-domain/admin
 ```
 
 ## Configuration
@@ -37,7 +39,17 @@ Set these in `wrangler.toml` under `[vars]`:
 Secrets (set via `wrangler secret put`):
 | Secret | Description |
 |---|---|
-| `HEARTBEAT_SECRET` | If set, all POST requests must include `X-Heartbeat-Secret` header |
+| `ADMIN_PASSWORD` | Password for the admin UI at `/admin` (username: `admin`) |
+
+## Token Management
+
+Tokens are managed via the admin UI at `/admin` (HTTP Basic Auth, username: `admin`).
+
+- Create tokens with a label (e.g. "foundrypulse", "dendora-web")
+- Each token is shown once on creation — copy it immediately
+- Delete tokens anytime; apps using deleted tokens will get 401
+- Tokens are stored in KV — no redeploy needed to add/remove
+- If no tokens exist, all heartbeats are accepted (first-run mode)
 
 ## API
 
@@ -85,13 +97,13 @@ POST /api/:app/heartbeat
 
 **Headers:**
 - `Content-Type: application/json`
-- `X-Heartbeat-Secret: <secret>` *(if `HEARTBEAT_SECRET` is configured)*
+- `X-Heartbeat-Secret: <token>` *(token created via admin UI)*
 
 **curl example:**
 ```bash
 curl -X POST https://status.example.com/api/my-app/heartbeat \
   -H "Content-Type: application/json" \
-  -H "X-Heartbeat-Secret: s3cret" \
+  -H "X-Heartbeat-Secret: hb_abc123..." \
   -d '{"app":{"name":"my-app","version":"1.0.0"}}'
 ```
 

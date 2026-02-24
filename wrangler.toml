@@ -25,5 +25,5 @@ FOOTER_URL  = "https://dendora.hu"
 pattern = "status.dendora.hu"
 custom_domain = true
 
-# Secret: shared heartbeat secret (set via `wrangler secret put HEARTBEAT_SECRET`)
-# All apps use the same secret in X-Heartbeat-Secret header
+# Secrets (set via `wrangler secret put`):
+#   ADMIN_PASSWORD — password for admin UI at /admin (username: admin)

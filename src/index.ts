@@ -7,11 +7,13 @@
  *   - A built-in HTML status dashboard
  *
  * Routes:
- *   POST /api/:app/heartbeat  — receive heartbeat (requires X-Heartbeat-Secret if configured)
+ *   POST /api/:app/heartbeat  — receive heartbeat (requires valid token)
  *   GET  /api/:app/status     — JSON status for an app
  *   GET  /api/:app/history    — JSON history for an app
  *   GET  /api/apps            — JSON list of all registered apps
+ *   POST /api/verify          — verify a token is valid
  *   GET  /version             — Worker version info
+ *   GET  /admin               — Admin UI (token management)
  *   GET  /:app                — HTML status page for an app
  *   GET  /                    — HTML dashboard (all apps)
  */
@@ -22,7 +24,7 @@ declare const GIT_REVISION: string
 
 export interface Env {
   HEARTBEAT_KV: KVNamespace
-  HEARTBEAT_SECRET?: string
+  ADMIN_PASSWORD: string
   MAX_HISTORY?: string
   STALE_THRESHOLD_MINUTES?: string
   DASHBOARD_TITLE?: string
@@ -30,7 +32,8 @@ export interface Env {
   FOOTER_URL?: string
 }
 
-// Minimal required fields — everything else is accepted as-is
+// ─── Types ────────────────────────────────────────────────────────
+
 interface AppInfo {
   name: string
   version: string
@@ -49,6 +52,18 @@ interface StoredHeartbeat {
   ip: string | null
 }
 
+interface TokenEntry {
+  name: string
+  createdAt: string
+}
+
+interface TokenIndexEntry {
+  id: string
+  name: string
+  prefix: string
+  createdAt: string
+}
+
 // ─── KV key helpers ───────────────────────────────────────────────
 
 const kvKeys = {
@@ -56,6 +71,56 @@ const kvKeys = {
   history: (app: string, ts: string) => `heartbeat:${app}:history:${ts}`,
   authFailure: (app: string) => `heartbeat:${app}:auth-failure`,
   appList: 'apps:list',
+  token: (token: string) => `token:${token}`,
+  tokenIndex: 'tokens:index',
+}
+
+// ─── Token helpers ────────────────────────────────────────────────
+
+function generateToken(): string {
+  const bytes = new Uint8Array(20)
+  crypto.getRandomValues(bytes)
+  return 'hb_' + Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+async function getTokenIndex(env: Env): Promise<TokenIndexEntry[]> {
+  const data = await env.HEARTBEAT_KV.get(kvKeys.tokenIndex)
+  return data ? JSON.parse(data) : []
+}
+
+async function saveTokenIndex(env: Env, index: TokenIndexEntry[]): Promise<void> {
+  await env.HEARTBEAT_KV.put(kvKeys.tokenIndex, JSON.stringify(index))
+}
+
+async function verifyToken(env: Env, token: string | null): Promise<{ valid: boolean; tokenName: string | null }> {
+  if (!token) return { valid: false, tokenName: null }
+
+  // If no tokens exist yet, allow all (first-run)
+  const index = await getTokenIndex(env)
+  if (index.length === 0) return { valid: true, tokenName: null }
+
+  const data = await env.HEARTBEAT_KV.get(kvKeys.token(token))
+  if (!data) return { valid: false, tokenName: null }
+
+  const entry: TokenEntry = JSON.parse(data)
+  return { valid: true, tokenName: entry.name }
+}
+
+// ─── Admin auth helper ───────────────────────────────────────────
+
+function checkAdminAuth(request: Request, env: Env): boolean {
+  if (!env.ADMIN_PASSWORD) return false
+  const authHeader = request.headers.get('Authorization')
+  if (!authHeader) return false
+  const [scheme, credentials] = authHeader.split(' ', 2)
+  if (scheme !== 'Basic' || !credentials) return false
+  try {
+    const decoded = atob(credentials)
+    const [, password] = decoded.split(':', 2)
+    return password === env.ADMIN_PASSWORD
+  } catch {
+    return false
+  }
 }
 
 // ─── Entry point ──────────────────────────────────────────────────
@@ -71,6 +136,11 @@ export default {
 
     if (path === '/version') {
       return json({ version: APP_VERSION, revision: GIT_REVISION, deployedAt: DEPLOY_TIMESTAMP })
+    }
+
+    // Admin routes
+    if (path.startsWith('/admin')) {
+      return handleAdmin(request, env, path)
     }
 
     if (path.startsWith('/api/')) {
@@ -111,9 +181,9 @@ async function handleApi(request: Request, env: Env, path: string): Promise<Resp
     return handleHistory(env, historyMatch[1])
   }
 
-  // POST /api/verify — verify a secret is valid without sending a heartbeat
+  // POST /api/verify — verify a token is valid
   if (path === '/api/verify' && request.method === 'POST') {
-    return handleVerifySecret(request, env)
+    return handleVerifyToken(request, env)
   }
 
   // GET /api/apps
@@ -125,46 +195,39 @@ async function handleApi(request: Request, env: Env, path: string): Promise<Resp
   return json({ error: 'Not found' }, 404)
 }
 
-async function handleVerifySecret(request: Request, env: Env): Promise<Response> {
-  if (!env.HEARTBEAT_SECRET) {
-    return json({ valid: true, message: 'No HEARTBEAT_SECRET configured — all requests accepted' })
-  }
-
-  const secret = request.headers.get('X-Heartbeat-Secret')
-  if (!secret) {
+async function handleVerifyToken(request: Request, env: Env): Promise<Response> {
+  const token = request.headers.get('X-Heartbeat-Secret')
+  if (!token) {
     return json({ valid: false, message: 'No X-Heartbeat-Secret header provided' }, 401)
   }
 
-  const isValid = secret === env.HEARTBEAT_SECRET
+  const { valid, tokenName } = await verifyToken(env, token)
 
   return json({
-    valid: isValid,
-    message: isValid ? 'Secret is valid' : 'Secret does not match',
-    providedPrefix: secret.slice(0, 6) + '...',
-    expectedPrefix: env.HEARTBEAT_SECRET.slice(0, 6) + '...',
-  }, isValid ? 200 : 401)
+    valid,
+    tokenName,
+    message: valid ? 'Token is valid' : 'Token not recognized',
+    providedPrefix: token.slice(0, 10) + '...',
+  }, valid ? 200 : 401)
 }
 
 async function handleHeartbeat(request: Request, env: Env, appName: string): Promise<Response> {
-  // Auth check
-  const secret = request.headers.get('X-Heartbeat-Secret')
-  if (env.HEARTBEAT_SECRET) {
-    if (!secret || secret !== env.HEARTBEAT_SECRET) {
-      // Track auth failure for debugging stale status
-      const failure = {
-        timestamp: new Date().toISOString(),
-        hadSecret: !!secret,
-        secretPrefix: secret ? secret.slice(0, 6) + '...' : null,
-        expectedPrefix: env.HEARTBEAT_SECRET.slice(0, 6) + '...',
-        ip: request.headers.get('CF-Connecting-IP'),
-      }
-      await env.HEARTBEAT_KV.put(
-        kvKeys.authFailure(appName),
-        JSON.stringify(failure),
-        { expirationTtl: 7 * 24 * 60 * 60 },
-      )
-      return json({ error: 'Unauthorized' }, 401)
+  const token = request.headers.get('X-Heartbeat-Secret')
+  const { valid, tokenName } = await verifyToken(env, token)
+
+  if (!valid) {
+    const failure = {
+      timestamp: new Date().toISOString(),
+      hadToken: !!token,
+      tokenPrefix: token ? token.slice(0, 10) + '...' : null,
+      ip: request.headers.get('CF-Connecting-IP'),
     }
+    await env.HEARTBEAT_KV.put(
+      kvKeys.authFailure(appName),
+      JSON.stringify(failure),
+      { expirationTtl: 7 * 24 * 60 * 60 },
+    )
+    return json({ error: 'Unauthorized' }, 401)
   }
 
   let payload: HeartbeatPayload
@@ -199,7 +262,7 @@ async function handleHeartbeat(request: Request, env: Env, appName: string): Pro
   // Register app
   await registerApp(env, appName)
 
-  return json({ ok: true, receivedAt: now })
+  return json({ ok: true, receivedAt: now, tokenName })
 }
 
 async function handleStatus(env: Env, appName: string): Promise<Response> {
@@ -248,6 +311,68 @@ async function handleHistory(env: Env, appName: string): Promise<Response> {
   return json({ app: appName, count: entries.length, entries })
 }
 
+// ─── Admin handlers ───────────────────────────────────────────────
+
+async function handleAdmin(request: Request, env: Env, path: string): Promise<Response> {
+  // Admin UI (GET /admin) — serves HTML, auth handled by browser basic auth prompt
+  if ((path === '/admin' || path === '/admin/') && request.method === 'GET') {
+    if (!checkAdminAuth(request, env)) {
+      return new Response('Unauthorized', {
+        status: 401,
+        headers: { 'WWW-Authenticate': 'Basic realm="Admin"' },
+      })
+    }
+    return handleAdminPage(env)
+  }
+
+  // Admin API — all require auth
+  if (path.startsWith('/admin/api/')) {
+    if (!checkAdminAuth(request, env)) {
+      return json({ error: 'Unauthorized' }, 401)
+    }
+
+    // GET /admin/api/tokens
+    if (path === '/admin/api/tokens' && request.method === 'GET') {
+      const index = await getTokenIndex(env)
+      return json({ tokens: index })
+    }
+
+    // POST /admin/api/tokens — create a new token
+    if (path === '/admin/api/tokens' && request.method === 'POST') {
+      const body = await request.json() as { name?: string }
+      const name = body.name?.trim() || 'unnamed'
+      const token = generateToken()
+      const now = new Date().toISOString()
+
+      // Store token for O(1) auth lookup
+      await env.HEARTBEAT_KV.put(kvKeys.token(token), JSON.stringify({ name, createdAt: now } as TokenEntry))
+
+      // Update index
+      const index = await getTokenIndex(env)
+      index.push({ id: token, name, prefix: token.slice(0, 10) + '...', createdAt: now })
+      await saveTokenIndex(env, index)
+
+      return json({ token, name, createdAt: now }, 201)
+    }
+
+    // DELETE /admin/api/tokens/:id
+    const deleteMatch = path.match(/^\/admin\/api\/tokens\/(.+)$/)
+    if (deleteMatch && request.method === 'DELETE') {
+      const tokenId = decodeURIComponent(deleteMatch[1])
+
+      await env.HEARTBEAT_KV.delete(kvKeys.token(tokenId))
+
+      const index = await getTokenIndex(env)
+      const filtered = index.filter((t) => t.id !== tokenId)
+      await saveTokenIndex(env, filtered)
+
+      return json({ ok: true, deleted: tokenId })
+    }
+  }
+
+  return json({ error: 'Not found' }, 404)
+}
+
 // ─── App registry ─────────────────────────────────────────────────
 
 async function registerApp(env: Env, appName: string): Promise<void> {
@@ -265,6 +390,118 @@ async function getApps(env: Env): Promise<string[]> {
 }
 
 // ─── HTML pages ───────────────────────────────────────────────────
+
+async function handleAdminPage(env: Env): Promise<Response> {
+  const footer = buildFooter(env)
+
+  return html(`
+    <div class="container">
+      <a href="/" class="back">&larr; Dashboard</a>
+      <header>
+        <h1>🔑 Token Management</h1>
+      </header>
+
+      <section>
+        <h2>Create Token</h2>
+        <form id="create-form" class="token-form">
+          <input type="text" id="token-name" placeholder="Token name (e.g. foundrypulse)" class="input" required>
+          <button type="submit" class="btn">Create</button>
+        </form>
+        <div id="new-token-result" class="new-token" style="display:none">
+          <p>Token created! Copy it now &mdash; it won't be shown again:</p>
+          <code id="new-token-value" class="token-display"></code>
+        </div>
+      </section>
+
+      <section>
+        <h2>Active Tokens</h2>
+        <div id="token-list">
+          <p class="empty">Loading...</p>
+        </div>
+      </section>
+      ${footer}
+    </div>
+
+    <style>
+      .token-form { display: flex; gap: 0.75rem; }
+      .input { background: #0f172a; border: 1px solid #334155; color: #e2e8f0; padding: 0.5rem 0.75rem; border-radius: 0.5rem; font-size: 0.875rem; flex: 1; }
+      .input:focus { outline: none; border-color: #60a5fa; }
+      .btn { background: #2563eb; color: #fff; border: none; padding: 0.5rem 1.25rem; border-radius: 0.5rem; font-size: 0.875rem; font-weight: 600; cursor: pointer; white-space: nowrap; }
+      .btn:hover { background: #1d4ed8; }
+      .btn-danger { background: #dc2626; }
+      .btn-danger:hover { background: #b91c1c; }
+      .btn-sm { padding: 0.25rem 0.75rem; font-size: 0.8125rem; }
+      .new-token { background: #14532d; border: 1px solid #22c55e; border-radius: 0.75rem; padding: 1rem; margin-top: 1rem; }
+      .new-token p { margin-bottom: 0.5rem; color: #86efac; font-size: 0.875rem; }
+      .token-display { display: block; word-break: break-all; font-size: 0.9375rem; padding: 0.5rem; background: #0f172a; border-radius: 0.375rem; user-select: all; cursor: pointer; }
+      .token-row { display: flex; justify-content: space-between; align-items: center; padding: 0.75rem 0; border-bottom: 1px solid #334155; }
+      .token-row:last-child { border-bottom: none; }
+      .token-info { display: flex; flex-direction: column; gap: 0.25rem; }
+      .token-name { font-weight: 600; font-size: 0.9375rem; }
+      .token-meta { color: #94a3b8; font-size: 0.8125rem; }
+    </style>
+
+    <script>
+      function escHtml(s) {
+        const d = document.createElement('div');
+        d.textContent = s;
+        return d.innerHTML;
+      }
+
+      async function api(method, path, body) {
+        const opts = { method, headers: {} };
+        if (body) {
+          opts.headers['Content-Type'] = 'application/json';
+          opts.body = JSON.stringify(body);
+        }
+        const res = await fetch(path, opts);
+        return res.json();
+      }
+
+      async function loadTokens() {
+        const { tokens } = await api('GET', '/admin/api/tokens');
+        const list = document.getElementById('token-list');
+        if (!tokens || tokens.length === 0) {
+          list.innerHTML = '<p class="empty">No tokens yet. Create one above.</p>';
+          return;
+        }
+        list.innerHTML = tokens.map(function(t) {
+          return '<div class="token-row">'
+            + '<div class="token-info">'
+            + '<span class="token-name">' + escHtml(t.name) + '</span>'
+            + '<span class="token-meta"><code>' + escHtml(t.prefix) + '</code> &middot; Created ' + new Date(t.createdAt).toLocaleDateString() + '</span>'
+            + '</div>'
+            + '<button class="btn btn-danger btn-sm" onclick="deleteToken(\\'' + escHtml(t.id) + '\\', \\'' + escHtml(t.name) + '\\')">Delete</button>'
+            + '</div>';
+        }).join('');
+      }
+
+      document.getElementById('create-form').addEventListener('submit', async function(e) {
+        e.preventDefault();
+        var nameInput = document.getElementById('token-name');
+        var name = nameInput.value.trim();
+        if (!name) return;
+
+        var data = await api('POST', '/admin/api/tokens', { name: name });
+        if (data.token) {
+          document.getElementById('new-token-value').textContent = data.token;
+          document.getElementById('new-token-result').style.display = 'block';
+          nameInput.value = '';
+          loadTokens();
+        }
+      });
+
+      async function deleteToken(id, name) {
+        if (!confirm('Delete token "' + name + '"? Apps using it will lose access.')) return;
+        await api('DELETE', '/admin/api/tokens/' + encodeURIComponent(id));
+        document.getElementById('new-token-result').style.display = 'none';
+        loadTokens();
+      }
+
+      loadTokens();
+    </script>
+  `)
+}
 
 async function handleDashboard(env: Env): Promise<Response> {
   const apps = await getApps(env)
@@ -560,8 +797,8 @@ function html(body: string, status = 200): Response {
 function corsHeaders(): Record<string, string> {
   return {
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Heartbeat-Secret',
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Heartbeat-Secret, Authorization',
   }
 }
 

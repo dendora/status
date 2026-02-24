@@ -54,6 +54,7 @@ interface StoredHeartbeat {
 const kvKeys = {
   latest: (app: string) => `heartbeat:${app}:latest`,
   history: (app: string, ts: string) => `heartbeat:${app}:history:${ts}`,
+  authFailure: (app: string) => `heartbeat:${app}:auth-failure`,
   appList: 'apps:list',
 }
 
@@ -110,6 +111,11 @@ async function handleApi(request: Request, env: Env, path: string): Promise<Resp
     return handleHistory(env, historyMatch[1])
   }
 
+  // POST /api/verify — verify a secret is valid without sending a heartbeat
+  if (path === '/api/verify' && request.method === 'POST') {
+    return handleVerifySecret(request, env)
+  }
+
   // GET /api/apps
   if (path === '/api/apps' && request.method === 'GET') {
     const apps = await getApps(env)
@@ -119,12 +125,44 @@ async function handleApi(request: Request, env: Env, path: string): Promise<Resp
   return json({ error: 'Not found' }, 404)
 }
 
+async function handleVerifySecret(request: Request, env: Env): Promise<Response> {
+  if (!env.HEARTBEAT_SECRET) {
+    return json({ valid: true, message: 'No HEARTBEAT_SECRET configured — all requests accepted' })
+  }
+
+  const secret = request.headers.get('X-Heartbeat-Secret')
+  if (!secret) {
+    return json({ valid: false, message: 'No X-Heartbeat-Secret header provided' }, 401)
+  }
+
+  const isValid = secret === env.HEARTBEAT_SECRET
+
+  return json({
+    valid: isValid,
+    message: isValid ? 'Secret is valid' : 'Secret does not match',
+    providedPrefix: secret.slice(0, 6) + '...',
+    expectedPrefix: env.HEARTBEAT_SECRET.slice(0, 6) + '...',
+  }, isValid ? 200 : 401)
+}
+
 async function handleHeartbeat(request: Request, env: Env, appName: string): Promise<Response> {
-  // Auth check — HEARTBEAT_SECRET supports comma-separated values so each app can use its own
+  // Auth check
   const secret = request.headers.get('X-Heartbeat-Secret')
   if (env.HEARTBEAT_SECRET) {
-    const validSecrets = env.HEARTBEAT_SECRET.split(',').map((s) => s.trim()).filter(Boolean)
-    if (!secret || !validSecrets.includes(secret)) {
+    if (!secret || secret !== env.HEARTBEAT_SECRET) {
+      // Track auth failure for debugging stale status
+      const failure = {
+        timestamp: new Date().toISOString(),
+        hadSecret: !!secret,
+        secretPrefix: secret ? secret.slice(0, 6) + '...' : null,
+        expectedPrefix: env.HEARTBEAT_SECRET.slice(0, 6) + '...',
+        ip: request.headers.get('CF-Connecting-IP'),
+      }
+      await env.HEARTBEAT_KV.put(
+        kvKeys.authFailure(appName),
+        JSON.stringify(failure),
+        { expirationTtl: 7 * 24 * 60 * 60 },
+      )
       return json({ error: 'Unauthorized' }, 401)
     }
   }
@@ -174,10 +212,20 @@ async function handleStatus(env: Env, appName: string): Promise<Response> {
   const staleMinutes = parseInt(env.STALE_THRESHOLD_MINUTES || '60', 10)
   const isStale = Date.now() - new Date(stored.receivedAt).getTime() > staleMinutes * 60 * 1000
 
+  // Include last auth failure info if status is stale (helps debug secret issues)
+  let lastAuthFailure = null
+  if (isStale) {
+    const failureData = await env.HEARTBEAT_KV.get(kvKeys.authFailure(appName))
+    if (failureData) {
+      lastAuthFailure = JSON.parse(failureData)
+    }
+  }
+
   return json({
     app: appName,
     status: isStale ? 'stale' : 'healthy',
     isStale,
+    ...(lastAuthFailure ? { lastAuthFailure } : {}),
     ...stored,
   })
 }

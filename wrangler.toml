@@ -17,6 +17,8 @@ DEPLOY_TIMESTAMP = "'unknown'"
 [vars]
 MAX_HISTORY = "50"
 STALE_THRESHOLD_MINUTES = "15"
+WRITE_THROTTLE_SECONDS = "600"   # Min interval between KV writes per app (10m). Increase for more apps.
+HISTORY_TTL_HOURS = "24"         # Keep last 24h of history per app
 DASHBOARD_TITLE = "Dendora Status Dashboard"
 FOOTER_TEXT = "© 2026 Dendora"
 FOOTER_URL  = "https://dendora.hu"

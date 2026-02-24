@@ -27,6 +27,8 @@ export interface Env {
   ADMIN_PASSWORD: string
   MAX_HISTORY?: string
   STALE_THRESHOLD_MINUTES?: string
+  WRITE_THROTTLE_SECONDS?: string
+  HISTORY_TTL_HOURS?: string
   DASHBOARD_TITLE?: string
   FOOTER_TEXT?: string
   FOOTER_URL?: string
@@ -52,6 +54,11 @@ interface StoredHeartbeat {
   ip: string | null
 }
 
+interface AppData {
+  latest: StoredHeartbeat
+  history: StoredHeartbeat[]
+}
+
 interface TokenEntry {
   name: string
   createdAt: string
@@ -67,10 +74,8 @@ interface TokenIndexEntry {
 // ─── KV key helpers ───────────────────────────────────────────────
 
 const kvKeys = {
-  latest: (app: string) => `heartbeat:${app}:latest`,
-  history: (app: string, ts: string) => `heartbeat:${app}:history:${ts}`,
+  app: (app: string) => `heartbeat:${app}`,
   authFailure: (app: string) => `heartbeat:${app}:auth-failure`,
-  appList: 'apps:list',
   token: (token: string) => `token:${token}`,
   tokenIndex: 'tokens:index',
 }
@@ -249,29 +254,46 @@ async function handleHeartbeat(request: Request, env: Env, appName: string): Pro
     ip: request.headers.get('CF-Connecting-IP'),
   }
 
-  // Store latest
-  await env.HEARTBEAT_KV.put(kvKeys.latest(appName), JSON.stringify(stored))
+  const throttleSeconds = parseInt(env.WRITE_THROTTLE_SECONDS || '600', 10)
+  const maxHistory = parseInt(env.MAX_HISTORY || '50', 10)
+  const historyTtlHours = parseInt(env.HISTORY_TTL_HOURS || '24', 10)
 
-  // Store in history (TTL: 30 days)
-  await env.HEARTBEAT_KV.put(
-    kvKeys.history(appName, now),
-    JSON.stringify(stored),
-    { expirationTtl: 30 * 24 * 60 * 60 },
-  )
+  // Read current combined key (1 read — cheap on free tier)
+  const existing = await env.HEARTBEAT_KV.get(kvKeys.app(appName))
+  const appData: AppData = existing
+    ? JSON.parse(existing)
+    : { latest: stored, history: [] }
 
-  // Register app
-  await registerApp(env, appName)
+  // Write throttle: skip KV write if last write is within the throttle window
+  if (existing) {
+    const lastWriteAge = Date.now() - new Date(appData.latest.receivedAt).getTime()
+    if (lastWriteAge < throttleSeconds * 1000) {
+      return json({ ok: true, receivedAt: now, throttled: true, tokenName })
+    }
+  }
+
+  // Update combined key
+  appData.latest = stored
+  appData.history.push(stored)
+
+  // Trim history by age and count
+  const ttlCutoff = Date.now() - historyTtlHours * 60 * 60 * 1000
+  appData.history = appData.history
+    .filter((h) => new Date(h.receivedAt).getTime() > ttlCutoff)
+    .slice(-maxHistory)
+
+  await env.HEARTBEAT_KV.put(kvKeys.app(appName), JSON.stringify(appData))
 
   return json({ ok: true, receivedAt: now, tokenName })
 }
 
 async function handleStatus(env: Env, appName: string): Promise<Response> {
-  const data = await env.HEARTBEAT_KV.get(kvKeys.latest(appName))
-  if (!data) {
+  const raw = await env.HEARTBEAT_KV.get(kvKeys.app(appName))
+  if (!raw) {
     return json({ error: 'No heartbeat received', app: appName }, 404)
   }
 
-  const stored: StoredHeartbeat = JSON.parse(data)
+  const { latest: stored }: AppData = JSON.parse(raw)
   const staleMinutes = parseInt(env.STALE_THRESHOLD_MINUTES || '60', 10)
   const isStale = Date.now() - new Date(stored.receivedAt).getTime() > staleMinutes * 60 * 1000
 
@@ -294,19 +316,13 @@ async function handleStatus(env: Env, appName: string): Promise<Response> {
 }
 
 async function handleHistory(env: Env, appName: string): Promise<Response> {
-  const prefix = `heartbeat:${appName}:history:`
-  const maxHistory = parseInt(env.MAX_HISTORY || '50', 10)
-  const list = await env.HEARTBEAT_KV.list({ prefix, limit: maxHistory })
-
-  const entries: StoredHeartbeat[] = []
-  for (const key of list.keys) {
-    const data = await env.HEARTBEAT_KV.get(key.name)
-    if (data) {
-      entries.push(JSON.parse(data))
-    }
+  const raw = await env.HEARTBEAT_KV.get(kvKeys.app(appName))
+  if (!raw) {
+    return json({ error: 'No heartbeat received', app: appName }, 404)
   }
 
-  entries.reverse()
+  const appData: AppData = JSON.parse(raw)
+  const entries = [...appData.history].reverse()
 
   return json({ app: appName, count: entries.length, entries })
 }
@@ -384,18 +400,15 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
 
 // ─── App registry ─────────────────────────────────────────────────
 
-async function registerApp(env: Env, appName: string): Promise<void> {
-  const existing = await env.HEARTBEAT_KV.get(kvKeys.appList)
-  const apps: string[] = existing ? JSON.parse(existing) : []
-  if (!apps.includes(appName)) {
-    apps.push(appName)
-    await env.HEARTBEAT_KV.put(kvKeys.appList, JSON.stringify(apps))
-  }
-}
-
 async function getApps(env: Env): Promise<string[]> {
-  const data = await env.HEARTBEAT_KV.get(kvKeys.appList)
-  return data ? JSON.parse(data) : []
+  const list = await env.HEARTBEAT_KV.list({ prefix: 'heartbeat:' })
+  const apps = new Set<string>()
+  for (const key of list.keys) {
+    // Match heartbeat:{app} but not heartbeat:{app}:auth-failure
+    const match = key.name.match(/^heartbeat:([^:]+)$/)
+    if (match) apps.add(match[1])
+  }
+  return [...apps].sort()
 }
 
 // ─── HTML pages ───────────────────────────────────────────────────
@@ -611,9 +624,9 @@ async function handleDashboard(env: Env): Promise<Response> {
     const appEntries: { name: string; stored: StoredHeartbeat; statusClass: string; statusLabel: string; age: number }[] = []
 
     for (const app of apps) {
-      const data = await env.HEARTBEAT_KV.get(kvKeys.latest(app))
+      const data = await env.HEARTBEAT_KV.get(kvKeys.app(app))
       if (data) {
-        const stored: StoredHeartbeat = JSON.parse(data)
+        const { latest: stored }: AppData = JSON.parse(data)
         const age = Date.now() - new Date(stored.receivedAt).getTime()
         const isStale = age > staleMinutes * 60 * 1000
         const dbStatus = (stored.payload as Record<string, any>).database?.status
@@ -666,7 +679,7 @@ async function handleDashboard(env: Env): Promise<Response> {
 }
 
 async function handleAppPage(env: Env, appName: string): Promise<Response> {
-  const data = await env.HEARTBEAT_KV.get(kvKeys.latest(appName))
+  const data = await env.HEARTBEAT_KV.get(kvKeys.app(appName))
   if (!data) {
     return html(`
       <div class="container">
@@ -677,7 +690,7 @@ async function handleAppPage(env: Env, appName: string): Promise<Response> {
     `, 404)
   }
 
-  const stored: StoredHeartbeat = JSON.parse(data)
+  const { latest: stored }: AppData = JSON.parse(data)
   const p = stored.payload
   const staleMinutes = parseInt(env.STALE_THRESHOLD_MINUTES || '60', 10)
   const age = Date.now() - new Date(stored.receivedAt).getTime()

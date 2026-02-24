@@ -18,19 +18,21 @@ jobs:
       - name: Install dependencies
         run: npm install
 
-      - name: Set deploy metadata
-        id: meta
+      - name: Inject deploy metadata
         run: |
-          echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
-          echo "revision=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
-          echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          VERSION=$(node -p 'require("./package.json").version')
+          REVISION=$(git rev-parse --short HEAD)
+          TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          sed -i "s/0.0.0-dev/$VERSION/" wrangler.toml
+          sed -i "s/'dev'/'$REVISION'/" wrangler.toml
+          sed -i "s/'unknown'/'$TIMESTAMP'/" wrangler.toml
 
       - name: Deploy to Cloudflare
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy --define APP_VERSION:"'${{ steps.meta.outputs.version }}'" --define GIT_REVISION:"'${{ steps.meta.outputs.revision }}'" --define DEPLOY_TIMESTAMP:"'${{ steps.meta.outputs.timestamp }}'"
+          command: deploy
           secrets: |
             HEARTBEAT_SECRET
         env:

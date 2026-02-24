@@ -10,7 +10,9 @@ binding = "HEARTBEAT_KV"
 id = "ecb031f15d0d4ac0ba386e866e98b536"
 
 [define]
-# APP_VERSION and DEPLOY_TIMESTAMP are injected at deploy time via --define flags
+APP_VERSION = "'0.0.0-dev'"
+GIT_REVISION = "'dev'"
+DEPLOY_TIMESTAMP = "'unknown'"
 
 [vars]
 MAX_HISTORY = "50"

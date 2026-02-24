@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy --define DEPLOY_TIMESTAMP:\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"",
+    "deploy": "wrangler deploy --define DEPLOY_TIMESTAMP:\"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'\"",
     "tail": "wrangler tail"
   },
   "devDependencies": {

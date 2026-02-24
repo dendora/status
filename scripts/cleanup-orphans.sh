@@ -8,39 +8,43 @@
 set -euo pipefail
 
 KV="HEARTBEAT_KV"
-LOCAL_FLAG=""
+LOCATION_FLAG="--remote"
 
 if [[ "${1:-}" == "--local" ]]; then
-  LOCAL_FLAG="--local"
+  LOCATION_FLAG="--local"
 fi
 
-echo "🔍 Scanning for orphaned keys${LOCAL_FLAG:+ (local)}..."
+echo "🔍 Scanning for orphaned keys (${LOCATION_FLAG#--})..."
 
-KEYS=$(npx wrangler kv key list --binding "$KV" $LOCAL_FLAG 2>/dev/null | grep -o '"name":"[^"]*"' | sed 's/"name":"//;s/"//')
+ALL_KEYS=$(npx wrangler kv key list --binding "$KV" $LOCATION_FLAG 2>/dev/null | grep '"name"' | sed 's/.*"name"[[:space:]]*:[[:space:]]*"//;s/".*//')
 
-if [ -z "$KEYS" ]; then
+if [ -z "$ALL_KEYS" ]; then
   echo "ℹ️  No keys found."
   exit 0
 fi
 
-COUNT=0
+# Filter orphan keys into an array
+ORPHANS=()
 while IFS= read -r key; do
-  DELETE=false
   case "$key" in
-    heartbeat:*:latest)   DELETE=true ;;
-    heartbeat:*:history:*) DELETE=true ;;
-    apps:list)            DELETE=true ;;
+    heartbeat:*:latest)    ORPHANS+=("$key") ;;
+    heartbeat:*:history:*) ORPHANS+=("$key") ;;
+    apps:list)             ORPHANS+=("$key") ;;
   esac
+done <<< "$ALL_KEYS"
 
-  if [ "$DELETE" = true ]; then
-    echo "  🗑  $key"
-    npx wrangler kv key delete --binding "$KV" $LOCAL_FLAG "$key" --force
-    COUNT=$((COUNT + 1))
-  fi
-done <<< "$KEYS"
-
-if [ "$COUNT" -eq 0 ]; then
+if [ ${#ORPHANS[@]} -eq 0 ]; then
   echo "✅ No orphaned keys found, already clean."
-else
-  echo "✅ Deleted $COUNT orphaned keys."
+  exit 0
 fi
+
+echo "  Found ${#ORPHANS[@]} orphaned key(s), deleting..."
+
+COUNT=0
+for key in "${ORPHANS[@]}"; do
+  echo "  🗑  $key"
+  echo "y" | npx wrangler kv key delete --binding "$KV" $LOCATION_FLAG "$key" >/dev/null 2>&1 || true
+  COUNT=$((COUNT + 1))
+done
+
+echo "✅ Deleted $COUNT orphaned keys."

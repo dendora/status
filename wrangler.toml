@@ -27,5 +27,8 @@ FOOTER_URL  = "https://dendora.hu"
 pattern = "status.dendora.hu"
 custom_domain = true
 
+[triggers]
+crons = ["*/5 * * * *"]   # Run ping monitors every 5 minutes
+
 # Secrets (set via `wrangler secret put`):
 #   ADMIN_PASSWORD — password for admin UI at /admin (username: admin)

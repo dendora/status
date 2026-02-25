@@ -6,6 +6,9 @@
  *   - A JSON status API
  *   - A built-in HTML status dashboard
  *
+ * Also supports active ping monitoring — configure URLs in the admin UI
+ * and the worker checks them on a cron schedule (every 5 minutes).
+ *
  * Routes:
  *   POST /api/:app/heartbeat  — receive heartbeat (requires valid token)
  *   GET  /api/:app/status     — JSON status for an app
@@ -13,9 +16,12 @@
  *   GET  /api/apps            — JSON list of all registered apps
  *   POST /api/verify          — verify a token is valid
  *   GET  /version             — Worker version info
- *   GET  /admin               — Admin UI (token management)
+ *   GET  /admin               — Admin UI (token + monitor management)
  *   GET  /:app                — HTML status page for an app
  *   GET  /                    — HTML dashboard (all apps)
+ *
+ * Cron:
+ *   scheduled()               — ping all enabled monitors
  */
 
 declare const APP_VERSION: string
@@ -71,6 +77,16 @@ interface TokenIndexEntry {
   createdAt: string
 }
 
+interface PingMonitor {
+  id: string
+  name: string
+  url: string
+  expectedStatus: number
+  contentMatch?: string
+  enabled: boolean
+  createdAt: string
+}
+
 // ─── KV key helpers ───────────────────────────────────────────────
 
 const kvKeys = {
@@ -78,6 +94,7 @@ const kvKeys = {
   authFailure: (app: string) => `heartbeat:${app}:auth-failure`,
   token: (token: string) => `token:${token}`,
   tokenIndex: 'tokens:index',
+  monitorIndex: 'monitors:index',
 }
 
 // ─── Token helpers ────────────────────────────────────────────────
@@ -95,6 +112,21 @@ async function getTokenIndex(env: Env): Promise<TokenIndexEntry[]> {
 
 async function saveTokenIndex(env: Env, index: TokenIndexEntry[]): Promise<void> {
   await env.HEARTBEAT_KV.put(kvKeys.tokenIndex, JSON.stringify(index))
+}
+
+// ─── Monitor helpers ──────────────────────────────────────────────
+
+async function getMonitorIndex(env: Env): Promise<PingMonitor[]> {
+  const data = await env.HEARTBEAT_KV.get(kvKeys.monitorIndex)
+  return data ? JSON.parse(data) : []
+}
+
+async function saveMonitorIndex(env: Env, index: PingMonitor[]): Promise<void> {
+  await env.HEARTBEAT_KV.put(kvKeys.monitorIndex, JSON.stringify(index))
+}
+
+function slugify(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48)
 }
 
 async function verifyToken(env: Env, token: string | null): Promise<{ valid: boolean; tokenName: string | null }> {
@@ -182,6 +214,85 @@ export default {
     }
 
     return new Response(null, { status: 404 })
+  },
+
+  async scheduled(_event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
+    const monitors = await getMonitorIndex(env)
+    const enabled = monitors.filter((m) => m.enabled)
+
+    const staleMinutes = parseInt(env.STALE_THRESHOLD_MINUTES || '15', 10)
+    const maxHistory = parseInt(env.MAX_HISTORY || '50', 10)
+    const historyTtlHours = parseInt(env.HISTORY_TTL_HOURS || '24', 10)
+
+    await Promise.allSettled(enabled.map(async (monitor) => {
+      const now = new Date().toISOString()
+      let status = 'healthy'
+      let statusCode = 0
+      let latencyMs = 0
+      let errorMessage: string | undefined
+
+      try {
+        const start = Date.now()
+        const res = await fetch(monitor.url, {
+          method: 'GET',
+          headers: { 'User-Agent': 'heartbeat-status-monitor/1.0' },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(15_000),
+        })
+        latencyMs = Date.now() - start
+        statusCode = res.status
+
+        if (statusCode !== monitor.expectedStatus) {
+          status = 'error'
+          errorMessage = `Expected ${monitor.expectedStatus}, got ${statusCode}`
+        }
+
+        if (status === 'healthy' && monitor.contentMatch) {
+          const body = await res.text()
+          if (!body.includes(monitor.contentMatch)) {
+            status = 'error'
+            errorMessage = `Content match "${monitor.contentMatch}" not found`
+          }
+        }
+      } catch (err: unknown) {
+        status = 'error'
+        errorMessage = err instanceof Error ? err.message : 'Fetch failed'
+      }
+
+      const stored: StoredHeartbeat = {
+        payload: {
+          app: { name: monitor.name, version: 'ping' },
+          timestamp: now,
+          monitor: {
+            type: 'ping',
+            url: monitor.url,
+            status,
+            statusCode,
+            latencyMs,
+            expectedStatus: monitor.expectedStatus,
+            ...(errorMessage ? { error: errorMessage } : {}),
+          },
+        } as HeartbeatPayload,
+        receivedAt: now,
+        ip: null,
+      }
+
+      // Read + update combined key (same structure as heartbeat)
+      const existing = await env.HEARTBEAT_KV.get(kvKeys.app(monitor.id))
+      const appData: AppData = existing
+        ? JSON.parse(existing)
+        : { latest: stored, history: [] }
+
+      appData.latest = stored
+      appData.history.push(stored)
+
+      const ttlCutoff = Date.now() - historyTtlHours * 60 * 60 * 1000
+      appData.history = appData.history
+        .filter((h) => new Date(h.receivedAt).getTime() > ttlCutoff)
+        .slice(-maxHistory)
+
+      await env.HEARTBEAT_KV.put(kvKeys.app(monitor.id), JSON.stringify(appData))
+    }))
   },
 }
 
@@ -315,7 +426,20 @@ async function handleStatus(env: Env, appName: string): Promise<Response> {
 
   const { latest: stored }: AppData = JSON.parse(raw)
   const staleMinutes = parseInt(env.STALE_THRESHOLD_MINUTES || '60', 10)
-  const isStale = Date.now() - new Date(stored.receivedAt).getTime() > staleMinutes * 60 * 1000
+  const age = Date.now() - new Date(stored.receivedAt).getTime()
+  const monitorData = (stored.payload as Record<string, any>).monitor
+  const isPing = monitorData?.type === 'ping'
+
+  let status: string
+  let isStale: boolean
+
+  if (isPing) {
+    status = monitorData?.status === 'healthy' ? 'healthy' : 'error'
+    isStale = false
+  } else {
+    isStale = age > staleMinutes * 60 * 1000
+    status = isStale ? 'stale' : 'healthy'
+  }
 
   // Include last auth failure info if status is stale (helps debug secret issues)
   let lastAuthFailure = null
@@ -328,8 +452,9 @@ async function handleStatus(env: Env, appName: string): Promise<Response> {
 
   return json({
     app: appName,
-    status: isStale ? 'stale' : 'healthy',
+    status,
     isStale,
+    ...(isPing ? { type: 'ping' } : {}),
     ...(lastAuthFailure ? { lastAuthFailure } : {}),
     ...stored,
   })
@@ -373,21 +498,12 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
       return json({ tokens: index })
     }
 
-    // POST /admin/api/tokens — create or import a token
+    // POST /admin/api/tokens — create a token
     if (path === '/admin/api/tokens' && request.method === 'POST') {
-      const body = await request.json() as { name?: string; token?: string }
+      const body = await request.json() as { name?: string }
       const name = body.name?.trim() || 'unnamed'
-      const token = body.token?.trim() || generateToken()
-      const imported = !!body.token?.trim()
+      const token = generateToken()
       const now = new Date().toISOString()
-
-      // Check for duplicate if importing
-      if (imported) {
-        const existing = await env.HEARTBEAT_KV.get(kvKeys.token(token))
-        if (existing) {
-          return json({ error: 'Token already exists' }, 409)
-        }
-      }
 
       // Store token for O(1) auth lookup
       await env.HEARTBEAT_KV.put(kvKeys.token(token), JSON.stringify({ name, createdAt: now } as TokenEntry))
@@ -397,7 +513,7 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
       index.push({ id: token, name, prefix: token.slice(0, 10) + '...', createdAt: now })
       await saveTokenIndex(env, index)
 
-      return json({ token, name, createdAt: now, imported }, 201)
+      return json({ token, name, createdAt: now }, 201)
     }
 
     // DELETE /admin/api/tokens/:id
@@ -412,6 +528,84 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
       await saveTokenIndex(env, filtered)
 
       return json({ ok: true, deleted: tokenId })
+    }
+
+    // ─── Monitor CRUD ───────────────────────────────────────────
+
+    // GET /admin/api/monitors
+    if (path === '/admin/api/monitors' && request.method === 'GET') {
+      const monitors = await getMonitorIndex(env)
+      return json({ monitors })
+    }
+
+    // POST /admin/api/monitors — create a ping monitor
+    if (path === '/admin/api/monitors' && request.method === 'POST') {
+      const body = await request.json() as Partial<PingMonitor>
+      const name = body.name?.trim()
+      const url = body.url?.trim()
+      if (!name || !url) {
+        return json({ error: 'name and url are required' }, 400)
+      }
+      try { new URL(url) } catch { return json({ error: 'Invalid URL' }, 400) }
+
+      const id = slugify(name)
+      if (!id) return json({ error: 'Invalid name' }, 400)
+
+      const monitors = await getMonitorIndex(env)
+      if (monitors.some((m) => m.id === id)) {
+        return json({ error: 'Monitor with this name already exists' }, 409)
+      }
+
+      const monitor: PingMonitor = {
+        id,
+        name,
+        url,
+        expectedStatus: body.expectedStatus || 200,
+        contentMatch: body.contentMatch?.trim() || undefined,
+        enabled: body.enabled !== false,
+        createdAt: new Date().toISOString(),
+      }
+
+      monitors.push(monitor)
+      await saveMonitorIndex(env, monitors)
+      return json(monitor, 201)
+    }
+
+    // PUT /admin/api/monitors/:id — update a ping monitor
+    const updateMonitorMatch = path.match(/^\/admin\/api\/monitors\/([a-z0-9][a-z0-9-]*)$/)
+    if (updateMonitorMatch && request.method === 'PUT') {
+      const monitorId = updateMonitorMatch[1]
+      const monitors = await getMonitorIndex(env)
+      const idx = monitors.findIndex((m) => m.id === monitorId)
+      if (idx === -1) return json({ error: 'Monitor not found' }, 404)
+
+      const body = await request.json() as Partial<PingMonitor>
+      if (body.url !== undefined) {
+        const url = body.url.trim()
+        try { new URL(url) } catch { return json({ error: 'Invalid URL' }, 400) }
+        monitors[idx].url = url
+      }
+      if (body.name !== undefined) monitors[idx].name = body.name.trim()
+      if (body.expectedStatus !== undefined) monitors[idx].expectedStatus = body.expectedStatus
+      if (body.contentMatch !== undefined) monitors[idx].contentMatch = body.contentMatch.trim() || undefined
+      if (body.enabled !== undefined) monitors[idx].enabled = body.enabled
+
+      await saveMonitorIndex(env, monitors)
+      return json(monitors[idx])
+    }
+
+    // DELETE /admin/api/monitors/:id
+    const deleteMonitorMatch = path.match(/^\/admin\/api\/monitors\/([a-z0-9][a-z0-9-]*)$/)
+    if (deleteMonitorMatch && request.method === 'DELETE') {
+      const monitorId = deleteMonitorMatch[1]
+      const monitors = await getMonitorIndex(env)
+      const filtered = monitors.filter((m) => m.id !== monitorId)
+      if (filtered.length === monitors.length) return json({ error: 'Monitor not found' }, 404)
+
+      await saveMonitorIndex(env, filtered)
+      // Also clean up any stored heartbeat data for this monitor
+      await env.HEARTBEAT_KV.delete(kvKeys.app(monitorId))
+      return json({ ok: true, deleted: monitorId })
     }
   }
 
@@ -440,46 +634,46 @@ async function handleAdminPage(env: Env): Promise<Response> {
     <div class="container">
       <a href="/" class="back">&larr; Dashboard</a>
       <header>
-        <h1>🔑 Token Management</h1>
+        <h1>&#9881; Admin</h1>
       </header>
 
       <section>
-        <div class="tabs">
-          <button class="tab active" data-tab="create" onclick="switchTab('create')">Create Token</button>
-          <button class="tab" data-tab="import" onclick="switchTab('import')">Import Legacy Token</button>
-        </div>
-
-        <div id="tab-create" class="tab-panel active">
-          <form id="create-form" class="token-form">
-            <input type="text" id="token-name" placeholder="Token name (e.g. foundrypulse)" class="input" required>
-            <button type="submit" class="btn">Create</button>
-          </form>
-          <div id="new-token-result" class="new-token" style="display:none">
-            <p>Token created! Copy it now &mdash; it won't be shown again:</p>
-            <div class="token-copy-row">
-              <code id="new-token-value" class="token-display" onclick="copyToken()" title="Click to copy"></code>
-              <button class="btn btn-copy" onclick="copyToken()" id="copy-btn">Copy</button>
-            </div>
-            <p id="copy-feedback" class="copy-feedback" style="display:none">Copied!</p>
+        <h2>Tokens</h2>
+        <form id="create-form" class="token-form">
+          <input type="text" id="token-name" placeholder="Token name (e.g. foundrypulse)" class="input" required>
+          <button type="submit" class="btn">Create</button>
+        </form>
+        <div id="new-token-result" class="new-token" style="display:none">
+          <p>Token created! Copy it now &mdash; it won't be shown again:</p>
+          <div class="token-copy-row">
+            <code id="new-token-value" class="token-display" onclick="copyToken()" title="Click to copy"></code>
+            <button class="btn btn-copy" onclick="copyToken()" id="copy-btn">Copy</button>
           </div>
-        </div>
-
-        <div id="tab-import" class="tab-panel">
-          <p class="section-desc">Paste an existing token/secret to register it.</p>
-          <form id="import-form" class="token-form">
-            <input type="text" id="import-name" placeholder="Token name" class="input" required>
-            <input type="text" id="import-token" placeholder="Paste existing token" class="input" required>
-            <button type="submit" class="btn btn-import">Import</button>
-          </form>
-          <div id="import-result" class="import-result" style="display:none">
-            <p id="import-message"></p>
-          </div>
+          <p id="copy-feedback" class="copy-feedback" style="display:none">Copied!</p>
         </div>
       </section>
 
       <section style="margin-top: 1.5rem">
         <h2>Active Tokens</h2>
         <div id="token-list">
+          <p class="empty">Loading...</p>
+        </div>
+      </section>
+
+      <section style="margin-top: 2rem">
+        <h2>Ping Monitors</h2>
+        <p class="section-desc">Actively check URLs on a schedule. Results appear on the dashboard alongside heartbeat apps.</p>
+        <form id="monitor-form" class="token-form" style="margin-top: 0.75rem">
+          <input type="text" id="monitor-name" placeholder="Name (e.g. marketing-site)" class="input" required>
+          <input type="url" id="monitor-url" placeholder="https://example.com" class="input" required>
+          <input type="number" id="monitor-status" placeholder="200" class="input" style="max-width:5rem" value="200">
+          <input type="text" id="monitor-content" placeholder="Content match (optional)" class="input" style="flex:0.6">
+          <button type="submit" class="btn btn-monitor">Add Monitor</button>
+        </form>
+        <div id="monitor-result" class="result-msg" style="display:none">
+          <p id="monitor-message"></p>
+        </div>
+        <div id="monitor-list" style="margin-top: 1rem">
           <p class="empty">Loading...</p>
         </div>
       </section>
@@ -503,25 +697,31 @@ async function handleAdminPage(env: Env): Promise<Response> {
       .btn-copy { background: #166534; flex-shrink: 0; }
       .btn-copy:hover { background: #15803d; }
       .copy-feedback { color: #86efac; font-size: 0.8125rem; margin-top: 0.5rem; }
-      .tabs { display: flex; gap: 0; border-bottom: 1px solid #334155; margin-bottom: 1.25rem; }
-      .tab { background: none; border: none; color: #94a3b8; font-size: 0.875rem; font-weight: 600; padding: 0.625rem 1rem; cursor: pointer; border-bottom: 2px solid transparent; transition: color 0.2s, border-color 0.2s; }
-      .tab:hover { color: #e2e8f0; }
-      .tab.active { color: #60a5fa; border-bottom-color: #60a5fa; }
-      .tab-panel { display: none; }
-      .tab-panel.active { display: block; }
       .section-desc { color: #94a3b8; font-size: 0.8125rem; margin-bottom: 0.75rem; }
-      .btn-import { background: #7c3aed; }
-      .btn-import:hover { background: #6d28d9; }
-      .import-result { border-radius: 0.75rem; padding: 1rem; margin-top: 1rem; }
-      .import-result.success { background: #14532d; border: 1px solid #22c55e; }
-      .import-result.success p { color: #86efac; font-size: 0.875rem; }
-      .import-result.error { background: #450a0a; border: 1px solid #ef4444; }
-      .import-result.error p { color: #fca5a5; font-size: 0.875rem; }
+      .result-msg { border-radius: 0.75rem; padding: 1rem; margin-top: 1rem; }
+      .result-msg.success { background: #14532d; border: 1px solid #22c55e; }
+      .result-msg.success p { color: #86efac; font-size: 0.875rem; }
+      .result-msg.error { background: #450a0a; border: 1px solid #ef4444; }
+      .result-msg.error p { color: #fca5a5; font-size: 0.875rem; }
       .token-row { display: flex; justify-content: space-between; align-items: center; padding: 0.75rem 0; border-bottom: 1px solid #334155; }
       .token-row:last-child { border-bottom: none; }
       .token-info { display: flex; flex-direction: column; gap: 0.25rem; }
       .token-name { font-weight: 600; font-size: 0.9375rem; }
       .token-meta { color: #94a3b8; font-size: 0.8125rem; }
+      .btn-monitor { background: #0891b2; }
+      .btn-monitor:hover { background: #0e7490; }
+      .monitor-row { display: flex; justify-content: space-between; align-items: center; padding: 0.75rem 0; border-bottom: 1px solid #334155; gap: 0.75rem; }
+      .monitor-row:last-child { border-bottom: none; }
+      .monitor-info { display: flex; flex-direction: column; gap: 0.25rem; flex: 1; min-width: 0; }
+      .monitor-name { font-weight: 600; font-size: 0.9375rem; }
+      .monitor-url { color: #94a3b8; font-size: 0.8125rem; word-break: break-all; }
+      .monitor-meta { color: #94a3b8; font-size: 0.8125rem; }
+      .monitor-actions { display: flex; gap: 0.5rem; flex-shrink: 0; }
+      .badge-sm { font-size: 0.6875rem; font-weight: 600; padding: 0.0625rem 0.375rem; border-radius: 9999px; text-transform: uppercase; }
+      .badge-sm.enabled { background: #166534; color: #86efac; }
+      .badge-sm.disabled { background: #78350f; color: #fde68a; }
+      .btn-toggle { background: #475569; font-size: 0.75rem; padding: 0.25rem 0.625rem; }
+      .btn-toggle:hover { background: #64748b; }
     </style>
 
     <script>
@@ -574,45 +774,11 @@ async function handleAdminPage(env: Env): Promise<Response> {
         }
       });
 
-      document.getElementById('import-form').addEventListener('submit', async function(e) {
-        e.preventDefault();
-        var nameInput = document.getElementById('import-name');
-        var tokenInput = document.getElementById('import-token');
-        var name = nameInput.value.trim();
-        var token = tokenInput.value.trim();
-        if (!name || !token) return;
-
-        var resultDiv = document.getElementById('import-result');
-        var msgEl = document.getElementById('import-message');
-
-        var data = await api('POST', '/admin/api/tokens', { name: name, token: token });
-        if (data.error) {
-          resultDiv.className = 'import-result error';
-          msgEl.textContent = data.error;
-          resultDiv.style.display = 'block';
-        } else {
-          resultDiv.className = 'import-result success';
-          msgEl.textContent = 'Token "' + name + '" imported successfully!';
-          resultDiv.style.display = 'block';
-          nameInput.value = '';
-          tokenInput.value = '';
-          loadTokens();
-          setTimeout(function() { resultDiv.style.display = 'none'; }, 3000);
-        }
-      });
-
       async function deleteToken(id, name) {
         if (!confirm('Delete token "' + name + '"? Apps using it will lose access.')) return;
         await api('DELETE', '/admin/api/tokens/' + encodeURIComponent(id));
         document.getElementById('new-token-result').style.display = 'none';
         loadTokens();
-      }
-
-      function switchTab(tab) {
-        document.querySelectorAll('.tab').forEach(function(t) { t.classList.remove('active'); });
-        document.querySelectorAll('.tab-panel').forEach(function(p) { p.classList.remove('active'); });
-        document.querySelector('.tab[data-tab="' + tab + '"]').classList.add('active');
-        document.getElementById('tab-' + tab).classList.add('active');
       }
 
       function copyToken() {
@@ -627,6 +793,81 @@ async function handleAdminPage(env: Env): Promise<Response> {
       }
 
       loadTokens();
+
+      // ── Monitor management ──────────────────────────────────
+
+      async function loadMonitors() {
+        var data = await api('GET', '/admin/api/monitors');
+        var list = document.getElementById('monitor-list');
+        var monitors = data.monitors || [];
+        if (monitors.length === 0) {
+          list.innerHTML = '<p class="empty">No ping monitors configured.</p>';
+          return;
+        }
+        list.innerHTML = monitors.map(function(m) {
+          var statusBadge = m.enabled
+            ? '<span class="badge-sm enabled">enabled</span>'
+            : '<span class="badge-sm disabled">paused</span>';
+          var meta = 'Expect ' + m.expectedStatus + (m.contentMatch ? ' &middot; Match: "' + escHtml(m.contentMatch) + '"' : '');
+          return '<div class="monitor-row">'
+            + '<div class="monitor-info">'
+            + '<span class="monitor-name">' + escHtml(m.name) + ' ' + statusBadge + '</span>'
+            + '<span class="monitor-url">' + escHtml(m.url) + '</span>'
+            + '<span class="monitor-meta">' + meta + '</span>'
+            + '</div>'
+            + '<div class="monitor-actions">'
+            + '<button class="btn btn-toggle btn-sm" onclick="toggleMonitor(\\'' + escHtml(m.id) + '\\', ' + !m.enabled + ')">' + (m.enabled ? 'Pause' : 'Enable') + '</button>'
+            + '<button class="btn btn-danger btn-sm" onclick="deleteMonitor(\\'' + escHtml(m.id) + '\\', \\'' + escHtml(m.name) + '\\')">Delete</button>'
+            + '</div>'
+            + '</div>';
+        }).join('');
+      }
+
+      document.getElementById('monitor-form').addEventListener('submit', async function(e) {
+        e.preventDefault();
+        var name = document.getElementById('monitor-name').value.trim();
+        var url = document.getElementById('monitor-url').value.trim();
+        var expectedStatus = parseInt(document.getElementById('monitor-status').value) || 200;
+        var contentMatch = document.getElementById('monitor-content').value.trim();
+        if (!name || !url) return;
+
+        var resultDiv = document.getElementById('monitor-result');
+        var msgEl = document.getElementById('monitor-message');
+
+        var data = await api('POST', '/admin/api/monitors', {
+          name: name, url: url, expectedStatus: expectedStatus,
+          contentMatch: contentMatch || undefined
+        });
+
+        if (data.error) {
+          resultDiv.className = 'result-msg error';
+          msgEl.textContent = data.error;
+          resultDiv.style.display = 'block';
+        } else {
+          resultDiv.className = 'result-msg success';
+          msgEl.textContent = 'Monitor "' + name + '" created! It will be checked on the next cron run.';
+          resultDiv.style.display = 'block';
+          document.getElementById('monitor-name').value = '';
+          document.getElementById('monitor-url').value = '';
+          document.getElementById('monitor-status').value = '200';
+          document.getElementById('monitor-content').value = '';
+          loadMonitors();
+          setTimeout(function() { resultDiv.style.display = 'none'; }, 3000);
+        }
+      });
+
+      async function toggleMonitor(id, enabled) {
+        await api('PUT', '/admin/api/monitors/' + id, { enabled: enabled });
+        loadMonitors();
+      }
+
+      async function deleteMonitor(id, name) {
+        if (!confirm('Delete monitor "' + name + '"? This also removes its history.')) return;
+        await api('DELETE', '/admin/api/monitors/' + id);
+        loadMonitors();
+      }
+
+      loadMonitors();
     </script>
   `)
 }
@@ -641,19 +882,32 @@ async function handleDashboard(env: Env): Promise<Response> {
     appCards = '<p class="empty">No apps registered yet. Send your first heartbeat!</p>'
   } else {
     // Collect app data for sorting
-    const appEntries: { name: string; stored: StoredHeartbeat; statusClass: string; statusLabel: string; age: number }[] = []
+    const appEntries: { name: string; stored: StoredHeartbeat; statusClass: string; statusLabel: string; age: number; isPing: boolean }[] = []
 
     for (const app of apps) {
       const data = await env.HEARTBEAT_KV.get(kvKeys.app(app))
       if (data) {
         const { latest: stored }: AppData = JSON.parse(data)
         const age = Date.now() - new Date(stored.receivedAt).getTime()
-        const isStale = age > staleMinutes * 60 * 1000
-        const dbStatus = (stored.payload as Record<string, any>).database?.status
-        const hasDbError = dbStatus === 'error'
-        const statusClass = hasDbError ? 'error' : isStale ? 'stale' : 'healthy'
-        const statusLabel = hasDbError ? 'Error' : isStale ? 'Stale' : 'Healthy'
-        appEntries.push({ name: app, stored, statusClass, statusLabel, age })
+        const monitorData = (stored.payload as Record<string, any>).monitor
+        const isPing = monitorData?.type === 'ping'
+
+        let statusClass: string
+        let statusLabel: string
+        if (isPing) {
+          // Ping monitors: use the monitor's own status
+          const monitorStatus = monitorData?.status
+          statusClass = monitorStatus === 'healthy' ? 'healthy' : 'error'
+          statusLabel = monitorStatus === 'healthy' ? 'Up' : 'Down'
+        } else {
+          // Heartbeat apps: stale-based logic
+          const isStale = age > staleMinutes * 60 * 1000
+          const dbStatus = (stored.payload as Record<string, any>).database?.status
+          const hasDbError = dbStatus === 'error'
+          statusClass = hasDbError ? 'error' : isStale ? 'stale' : 'healthy'
+          statusLabel = hasDbError ? 'Error' : isStale ? 'Stale' : 'Healthy'
+        }
+        appEntries.push({ name: app, stored, statusClass, statusLabel, age, isPing })
       }
     }
 
@@ -665,10 +919,27 @@ async function handleDashboard(env: Env): Promise<Response> {
       return a.name.localeCompare(b.name)
     })
 
-    for (const { name, stored, statusClass, statusLabel, age } of appEntries) {
+    for (const { name, stored, statusClass, statusLabel, age, isPing } of appEntries) {
       const agoText = formatAge(age)
-      const uptimeFormatted = (stored.payload as Record<string, any>).server?.uptimeFormatted || ''
+      const monitorData = (stored.payload as Record<string, any>).monitor
 
+      if (isPing) {
+        const latency = monitorData?.latencyMs
+        const monitorUrl = monitorData?.url || ''
+        appCards += `
+          <a href="/${esc(name)}" class="card ${statusClass}">
+            <div class="card-header">
+              <span class="app-name">${esc(name)}</span>
+              <span class="badge ${statusClass}">${statusLabel}</span>
+            </div>
+            <div class="card-body">
+              <div class="info-row"><span class="label">Type</span><span class="value">Ping</span></div>
+              ${latency != null ? `<div class="info-row"><span class="label">Latency</span><span class="value">${latency} ms</span></div>` : ''}
+              <div class="info-row"><span class="label">Checked</span><span class="value">${agoText} ago</span></div>
+            </div>
+          </a>`
+      } else {
+        const uptimeFormatted = (stored.payload as Record<string, any>).server?.uptimeFormatted || ''
         appCards += `
           <a href="/${esc(name)}" class="card ${statusClass}">
             <div class="card-header">
@@ -681,6 +952,7 @@ async function handleDashboard(env: Env): Promise<Response> {
               <div class="info-row"><span class="label">Last seen</span><span class="value">${agoText} ago</span></div>
             </div>
           </a>`
+      }
     }
   }
 
@@ -714,13 +986,22 @@ async function handleAppPage(env: Env, appName: string): Promise<Response> {
   const p = stored.payload
   const staleMinutes = parseInt(env.STALE_THRESHOLD_MINUTES || '60', 10)
   const age = Date.now() - new Date(stored.receivedAt).getTime()
-  const isStale = age > staleMinutes * 60 * 1000
 
-  const dbStatus = (p as Record<string, any>).database?.status
-  const hasDbError = dbStatus === 'error'
+  const monitorData = (p as Record<string, any>).monitor
+  const isPing = monitorData?.type === 'ping'
 
-  const statusClass = hasDbError ? 'error' : isStale ? 'stale' : 'healthy'
-  const statusLabel = hasDbError ? 'Error' : isStale ? 'Stale' : 'Healthy'
+  let statusClass: string
+  let statusLabel: string
+  if (isPing) {
+    statusClass = monitorData?.status === 'healthy' ? 'healthy' : 'error'
+    statusLabel = monitorData?.status === 'healthy' ? 'Up' : 'Down'
+  } else {
+    const isStale = age > staleMinutes * 60 * 1000
+    const dbStatus = (p as Record<string, any>).database?.status
+    const hasDbError = dbStatus === 'error'
+    statusClass = hasDbError ? 'error' : isStale ? 'stale' : 'healthy'
+    statusLabel = hasDbError ? 'Error' : isStale ? 'Stale' : 'Healthy'
+  }
 
   // Dynamically render payload sections as tables
   const sectionsHtml = renderSections(p)

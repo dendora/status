@@ -9,6 +9,12 @@ account_id = "1fdf8765193b637077421c8e9e090ea0"
 binding = "HEARTBEAT_KV"
 id = "ecb031f15d0d4ac0ba386e866e98b536"
 
+# public/favicon.svg is bundled as text and served by the worker
+[[rules]]
+type = "Text"
+globs = ["**/*.svg"]
+fallthrough = true
+
 [define]
 APP_VERSION = "'0.0.0-dev'"
 GIT_REVISION = "'dev'"
@@ -19,6 +25,9 @@ MAX_HISTORY = "50"
 STALE_THRESHOLD_MINUTES = "15"
 WRITE_THROTTLE_SECONDS = "600"   # Min interval between KV writes per app (10m). Increase for more apps.
 HISTORY_TTL_HOURS = "24"         # Keep last 24h of history per app
+CONFIRM_CHECKS = "2"             # Failed checks in a row before a monitor counts as down
+SSL_WARN_DAYS = "14"             # Monitors with TLS checks turn degraded this close to expiry
+PUBLIC_URL = "https://status.dendora.hu"  # Used for links in alerts
 DASHBOARD_TITLE = "Dendora Status Dashboard"
 FOOTER_TEXT = "© 2026 Dendora"
 FOOTER_URL  = "https://dendora.hu"

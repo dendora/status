@@ -4,9 +4,9 @@
   "private": true,
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "VERSION=$(node -p \"require('./package.json').version\") && TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ) && REVISION=$(git rev-parse --short HEAD) && wrangler deploy --define APP_VERSION:\"'$VERSION'\" --define GIT_REVISION:\"'$REVISION'\" --define DEPLOY_TIMESTAMP:\"'$TIMESTAMP'\"",
+    "deploy": "VERSION=$(node -p \"require('./package.json').version\") && TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ) && REVISION=$(echo ${WORKERS_CI_COMMIT_SHA:-$(git rev-parse HEAD)} | cut -c1-7) && wrangler deploy --define APP_VERSION:\"'$VERSION'\" --define GIT_REVISION:\"'$REVISION'\" --define DEPLOY_TIMESTAMP:\"'$TIMESTAMP'\"",
     "tail": "wrangler tail",
-    "seed": "./scripts/seed-kv.sh",
+    "seed": "node scripts/seed-kv.mjs",
     "nuke": "./scripts/nuke-kv.sh",
     "cleanup": "./scripts/cleanup-orphans.sh"
   },

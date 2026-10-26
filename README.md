@@ -18,7 +18,8 @@ wrangler kv namespace create HEARTBEAT_KV
 # 4. Set admin password
 wrangler secret put ADMIN_PASSWORD
 
-# 5. Deploy
+# 5. Deploy (pushes to main deploy through Cloudflare Workers Builds,
+#    deploy command `npm run deploy`; this runs the same thing by hand)
 npm run deploy
 
 # 6. Create tokens via admin UI at https://your-domain/admin
@@ -31,7 +32,12 @@ Set these in `wrangler.toml` under `[vars]`:
 | Variable | Default | Description |
 |---|---|---|
 | `MAX_HISTORY` | `50` | Max history entries to return |
-| `STALE_THRESHOLD_MINUTES` | `60` | Minutes before a heartbeat is considered stale |
+| `STALE_THRESHOLD_MINUTES` | `60` | Minutes without a heartbeat before an app counts as down |
+| `WRITE_THROTTLE_SECONDS` | `600` | Minimum interval between stored heartbeats per app |
+| `HISTORY_TTL_HOURS` | `24` | How long raw heartbeat and check history is kept |
+| `CONFIRM_CHECKS` | `2` | Failed ping checks in a row before a monitor counts as down |
+| `SSL_WARN_DAYS` | `14` | Monitors with TLS checks turn degraded this close to certificate expiry |
+| `PUBLIC_URL` | *(none)* | Base URL of the dashboard, used for links in alerts |
 | `DASHBOARD_TITLE` | `Status Dashboard` | Title shown on the HTML dashboard |
 | `FOOTER_TEXT` | *(none)* | Footer text on the dashboard |
 | `FOOTER_URL` | *(none)* | Footer link URL |
@@ -50,6 +56,27 @@ Tokens are managed via the admin UI at `/admin` (HTTP Basic Auth, username: `adm
 - Delete tokens anytime; apps using deleted tokens will get 401
 - Tokens are stored in KV — no redeploy needed to add/remove
 - If no tokens exist, all heartbeats are accepted (first-run mode)
+
+## Monitoring, uptime and alerts
+
+The cron (every 5 minutes) checks each ping monitor and evaluates every heartbeat app:
+
+- **Statuses:** `up`, `degraded` (slow response or TLS certificate close to expiry) and `down` (wrong status code, missing text, failed JSON check, no heartbeat within the stale threshold, or `database.status: "error"` in the payload).
+- **Ping checks:** expected status code, text the body must contain, a JSON path that must exist or equal a value (e.g. `db.ok` = `true`), a latency limit, and TLS expiry. Workers can't see the served certificate, so expiry comes from Certificate Transparency logs (crt.sh) once a day and is the latest certificate issued for the host.
+- **Confirmation:** a monitor goes down only after `CONFIRM_CHECKS` failed checks in a row and recovers after one good check. Heartbeat apps change status as soon as the threshold passes.
+- **Uptime:** each status change opens or closes an incident (kept 90 days) under `state:<app>`. The dashboard shows 30 daily bars and 30-day uptime; app pages add 24-hour and 7-day figures, response times and incidents. State is written only when it changes, to keep KV writes low.
+- **Alerts:** every status change goes through `dispatchAlert()` in `src/alerts.ts`. It is logged to `alerts:log` (shown on the dashboard and admin page) and to `wrangler tail`. No delivery channels ship yet. To add one (Telegram, a webhook, email), implement `AlertChannel` and return it from `configuredChannels()` when its secrets are set. "Send a test event" on the admin page runs the whole pipeline.
+
+## Local development
+
+```bash
+echo 'ADMIN_PASSWORD=dev' > .dev.vars
+npm run seed        # sample apps, monitors, incidents and alerts in local KV
+npm run dev -- --test-scheduled
+curl 'localhost:8787/__scheduled?cron=*/5+*+*+*+*'   # run the cron once
+```
+
+The favicon lives at `public/favicon.svg` (the worker serves it, and tools like Paseo pick it up as the project icon). Pages swap in amber and red variants when something is degraded or down.
 
 ## API
 

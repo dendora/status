@@ -25,14 +25,16 @@
  */
 
 import faviconSvg from '../public/favicon.svg'
-import type { AlertEvent } from './alerts'
 import { configuredChannels, dispatchAlert, getAlertLog } from './alerts'
 import { clearedCookie, isAdmin, passwordMatches, sameOrigin, sessionCookie } from './auth'
-import { appendRecord, evaluate, getState, int, kvKeys, refreshSsl, runPing, track } from './status'
+import { getApps, getMonitorIndex, runChecks, target } from './checks'
+import { scheduler } from './scheduler'
+import { appendRecord, getState, int, kvKeys } from './status'
 import type { AppData, Env, HeartbeatPayload, PingMonitor, StoredHeartbeat, TokenEntry, TokenIndexEntry } from './types'
 import { adminPage, appPage, dashboardPage, faviconFor, loginPage, missingAppPage, toTarget } from './ui'
 
 export type { Env } from './types'
+export { Scheduler } from './scheduler'
 
 declare const APP_VERSION: string
 declare const DEPLOY_TIMESTAMP: string
@@ -57,10 +59,6 @@ async function saveTokenIndex(env: Env, index: TokenIndexEntry[]): Promise<void>
 
 // ─── Monitor helpers ──────────────────────────────────────────────
 
-async function getMonitorIndex(env: Env): Promise<PingMonitor[]> {
-  const data = await env.HEARTBEAT_KV.get(kvKeys.monitorIndex)
-  return data ? JSON.parse(data) : []
-}
 
 async function saveMonitorIndex(env: Env, index: PingMonitor[]): Promise<void> {
   await env.HEARTBEAT_KV.put(kvKeys.monitorIndex, JSON.stringify(index))
@@ -116,7 +114,7 @@ Allow: /
 // ─── Entry point ──────────────────────────────────────────────────
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
     const path = url.pathname
 
@@ -156,10 +154,12 @@ export default {
     }
 
     if (path.startsWith('/api/')) {
+      if (request.method === 'POST') ctx.waitUntil(scheduler(env).ensure())
       return handleApi(request, env, path)
     }
 
     if (path === '/' || path === '') {
+      ctx.waitUntil(scheduler(env).ensure())
       return handleDashboard(env)
     }
 
@@ -172,61 +172,13 @@ export default {
   },
 
   async scheduled(_event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
-    await runChecks(env)
+    const stub = scheduler(env)
+    await stub.ensure()
+    await stub.tick('cron')
   },
 }
 
-/** One round of checks: the cron runs it, and the admin "Run checks now" button */
-async function runChecks(env: Env): Promise<{ monitors: number; apps: number; changes: number }> {
-  const monitors = await getMonitorIndex(env)
-  const monitorIds = new Set(monitors.map((m) => m.id))
-  const confirm = Math.max(1, int(env.CONFIRM_CHECKS, 2))
-  const sslWarnDays = int(env.SSL_WARN_DAYS, 14)
-  const events: AlertEvent[] = []
 
-  // Ping monitors
-  await Promise.allSettled(monitors.filter((m) => m.enabled).map(async (monitor) => {
-    const state = await getState(env, monitor.id)
-    const ssl = await refreshSsl(monitor, state?.ssl, Date.now())
-    const result = await runPing(monitor, ssl, sslWarnDays)
-    const now = new Date().toISOString()
-
-    const stored: StoredHeartbeat = {
-      payload: { app: { name: monitor.name, version: 'ping' }, timestamp: now, monitor: result },
-      receivedAt: now,
-      ip: null,
-    }
-    const existing = await env.HEARTBEAT_KV.get(kvKeys.app(monitor.id))
-    const appData = appendRecord(existing ? JSON.parse(existing) : null, stored, env)
-    await env.HEARTBEAT_KV.put(kvKeys.app(monitor.id), JSON.stringify(appData))
-
-    const event = await track(env, target(env, monitor.id, 'ping', monitor.url), evaluate(stored, env), confirm, {
-      ssl,
-      statusCode: result.statusCode || undefined,
-      latencyMs: result.latencyMs || undefined,
-    })
-    if (event) events.push(event)
-  }))
-
-  // Heartbeat apps: staleness is already a time threshold, so no extra confirmation
-  const apps = (await getApps(env)).filter((id) => !monitorIds.has(id))
-  await Promise.allSettled(apps.map(async (id) => {
-    const raw = await env.HEARTBEAT_KV.get(kvKeys.app(id))
-    if (!raw) return
-    const { latest }: AppData = JSON.parse(raw)
-    const event = await track(env, target(env, id, 'heartbeat'), evaluate(latest, env), 1)
-    if (event) events.push(event)
-  }))
-
-  // One at a time: each dispatch appends to the shared alert log
-  for (const event of events) await dispatchAlert(env, event)
-  return { monitors: monitors.filter((m) => m.enabled).length, apps: apps.length, changes: events.length }
-}
-
-function target(env: Env, id: string, type: AlertEvent['target']['type'], url?: string): AlertEvent['target'] {
-  const base = env.PUBLIC_URL?.replace(/\/$/, '')
-  return { id, name: id, type, url, pageUrl: base ? `${base}/${id}` : undefined }
-}
 
 // ─── API handlers ─────────────────────────────────────────────────
 
@@ -396,7 +348,7 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
   // Admin UI (GET /admin): the admin page, or the login form
   if ((path === '/admin' || path === '/admin/') && request.method === 'GET') {
     if (!(await isAdmin(request, env))) return loginPage(env)
-    return adminPage(env, configuredChannels(env).map((c) => c.name))
+    return adminPage(env, configuredChannels(env).map((c) => c.name), await scheduler(env).status())
   }
 
   // POST /admin/login — password form; sets the session cookie
@@ -577,18 +529,6 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
   return json({ error: 'Not found' }, 404)
 }
 
-// ─── App registry ─────────────────────────────────────────────────
-
-async function getApps(env: Env): Promise<string[]> {
-  const list = await env.HEARTBEAT_KV.list({ prefix: 'heartbeat:' })
-  const apps = new Set<string>()
-  for (const key of list.keys) {
-    // Match heartbeat:{app} but not heartbeat:{app}:auth-failure
-    const match = key.name.match(/^heartbeat:([^:]+)$/)
-    if (match) apps.add(match[1])
-  }
-  return [...apps].sort()
-}
 
 // ─── HTML pages ───────────────────────────────────────────────────
 

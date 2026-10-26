@@ -1,5 +1,6 @@
 export interface Env {
   HEARTBEAT_KV: KVNamespace
+  SCHEDULER: DurableObjectNamespace<import('./scheduler').Scheduler>
   ADMIN_PASSWORD: string
   MAX_HISTORY?: string
   STALE_THRESHOLD_MINUTES?: string

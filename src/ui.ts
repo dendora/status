@@ -6,6 +6,7 @@
  */
 
 import type { AlertLogEntry } from './alerts'
+import type { SchedulerStatus } from './scheduler'
 import { dailyBars, evaluate, pingOf, uptimePct, uptimeWindow } from './status'
 import type { DayBar } from './status'
 import type { AppData, Env, Health, HeartbeatPayload, PingMonitor, StoredHeartbeat, TargetState } from './types'
@@ -472,7 +473,12 @@ function renderValue(key: string, value: unknown): string {
 
 // ─── Admin ────────────────────────────────────────────────────────
 
-export function adminPage(env: Env, channels: string[]): Response {
+export function adminPage(env: Env, channels: string[], sched: SchedulerStatus): Response {
+  const now = Date.now()
+  const lastRun = sched.lastRun
+    ? `Last automatic round ${now - sched.lastRun < 60_000 ? 'just now' : `${formatDuration(now - sched.lastRun)} ago`}${sched.nextAlarm ? `, next in ${formatDuration(Math.max(0, sched.nextAlarm - now)).replace('under a minute', 'less than a minute')}` : ''}.`
+    : 'No automatic round has run yet; the first starts within a minute.'
+  const lastRunLate = !sched.lastRun || now - sched.lastRun > 15 * 60_000
   const body = `
     <div class="summary">
       <div class="title-row">
@@ -490,7 +496,7 @@ export function adminPage(env: Env, channels: string[]): Response {
         <h2 id="monitors-h" class="panel-title">Ping monitors</h2>
         <button class="btn btn-quiet btn-sm" type="button" id="run-checks">Run checks now</button>
       </div>
-      <p class="muted small">The worker requests each URL every 5 minutes. A monitor counts as down after ${esc(env.CONFIRM_CHECKS || '2')} failed checks in a row.</p>
+      <p class="muted small">The worker requests each URL every 5 minutes. A monitor counts as down after ${esc(env.CONFIRM_CHECKS || '2')} failed checks in a row. <span class="${lastRunLate && sched.lastRun ? 'late' : ''}">${lastRun}</span></p>
       <details class="disclosure" id="monitor-details">
         <summary><span id="monitor-form-title">Add a monitor</span><span class="faint small">Status code, text, JSON, response time and TLS checks</span></summary>
         <form id="monitor-form" class="form" novalidate>
@@ -666,6 +672,7 @@ code { font: 0.8125rem/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; 
 .panel-title { font-size: 0.9375rem; font-weight: 600; }
 .panel > .panel-title { margin-bottom: 0.875rem; }
 .panel > .muted.small { margin: -0.375rem 0 1rem; max-width: 46rem; }
+.late { color: var(--down); }
 .title-row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
 .login { max-width: 26rem; }
 .login-form { display: flex; flex-wrap: wrap; align-items: end; gap: 0.75rem; }

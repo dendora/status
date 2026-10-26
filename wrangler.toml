@@ -36,8 +36,18 @@ FOOTER_URL  = "https://dendora.hu"
 pattern = "status.dendora.hu"
 custom_domain = true
 
+# Checks run every 5 minutes from a Durable Object alarm (src/scheduler.ts);
+# the cron is a second trigger in case one of them stops
+[[durable_objects.bindings]]
+name = "SCHEDULER"
+class_name = "Scheduler"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Scheduler"]
+
 [triggers]
-crons = ["*/5 * * * *"]   # Run ping monitors every 5 minutes
+crons = ["*/5 * * * *"]
 
 # Secrets (set via `wrangler secret put`):
 #   ADMIN_PASSWORD — password for admin UI at /admin (username: admin)

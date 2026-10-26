@@ -3,8 +3,10 @@
  *
  * Browsers log in on the /admin page and get a signed session cookie
  * (HttpOnly, SameSite=Strict, 30 days). The signature is keyed with
- * ADMIN_PASSWORD, so changing the password ends every session. Scripts can
- * still send HTTP Basic auth (any username) to the admin API.
+ * ADMIN_PASSWORD, so changing the password ends every session.
+ *
+ * No HTTP Basic auth: browsers cache Basic credentials until they close and
+ * resend them, so logging out would not log out.
  */
 
 import type { Env } from './types'
@@ -14,7 +16,7 @@ const SESSION_DAYS = 30
 
 export async function isAdmin(request: Request, env: Env): Promise<boolean> {
   if (!env.ADMIN_PASSWORD) return false
-  return (await basicAuthOk(request, env)) || (await sessionOk(request, env))
+  return sessionOk(request, env)
 }
 
 /**
@@ -22,7 +24,7 @@ export async function isAdmin(request: Request, env: Env): Promise<boolean> {
  * already blocks cross-site cookies, the Origin check backs it up.
  */
 export function sameOrigin(request: Request): boolean {
-  if (request.method === 'GET' || request.method === 'HEAD' || request.headers.has('Authorization')) return true
+  if (request.method === 'GET' || request.method === 'HEAD') return true
   return request.headers.get('Origin') === new URL(request.url).origin
 }
 
@@ -51,17 +53,6 @@ async function sessionOk(request: Request, env: Env): Promise<boolean> {
   const enc = new TextEncoder()
   const [a, b] = [enc.encode(sig), enc.encode(expected)]
   return a.byteLength === b.byteLength && crypto.subtle.timingSafeEqual(a, b)
-}
-
-async function basicAuthOk(request: Request, env: Env): Promise<boolean> {
-  const [scheme, credentials] = (request.headers.get('Authorization') || '').split(' ', 2)
-  if (scheme !== 'Basic' || !credentials) return false
-  try {
-    const decoded = atob(credentials)
-    return passwordMatches(decoded.slice(decoded.indexOf(':') + 1), env)
-  } catch {
-    return false
-  }
 }
 
 async function sign(message: string, env: Env): Promise<string> {

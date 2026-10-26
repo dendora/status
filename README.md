@@ -49,7 +49,7 @@ Secrets (set via `wrangler secret put`):
 
 ## Token Management
 
-Tokens are managed on the admin page at `/admin`. Log in with `ADMIN_PASSWORD`; the session lasts 30 days. Scripts can call the admin API (`/admin/api/...`) with HTTP Basic auth instead (any username, the admin password).
+Tokens are managed on the admin page at `/admin`. Log in with `ADMIN_PASSWORD`; the session lasts 30 days.
 
 - Create tokens with a label (e.g. "foundrypulse", "dendora-web")
 - Each token is shown once on creation — copy it immediately

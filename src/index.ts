@@ -27,9 +27,10 @@
 import faviconSvg from '../public/favicon.svg'
 import type { AlertEvent } from './alerts'
 import { configuredChannels, dispatchAlert, getAlertLog } from './alerts'
+import { clearedCookie, isAdmin, passwordMatches, sameOrigin, sessionCookie } from './auth'
 import { appendRecord, evaluate, getState, int, kvKeys, refreshSsl, runPing, track } from './status'
 import type { AppData, Env, HeartbeatPayload, PingMonitor, StoredHeartbeat, TokenEntry, TokenIndexEntry } from './types'
-import { adminPage, appPage, dashboardPage, faviconFor, missingAppPage, toTarget } from './ui'
+import { adminPage, appPage, dashboardPage, faviconFor, loginPage, missingAppPage, toTarget } from './ui'
 
 export type { Env } from './types'
 
@@ -100,23 +101,6 @@ async function verifyToken(env: Env, token: string | null): Promise<{ valid: boo
 
   const entry: TokenEntry = JSON.parse(data)
   return { valid: true, tokenName: entry.name }
-}
-
-// ─── Admin auth helper ───────────────────────────────────────────
-
-function checkAdminAuth(request: Request, env: Env): boolean {
-  if (!env.ADMIN_PASSWORD) return false
-  const authHeader = request.headers.get('Authorization')
-  if (!authHeader) return false
-  const [scheme, credentials] = authHeader.split(' ', 2)
-  if (scheme !== 'Basic' || !credentials) return false
-  try {
-    const decoded = atob(credentials)
-    const [, password] = decoded.split(':', 2)
-    return password === env.ADMIN_PASSWORD
-  } catch {
-    return false
-  }
 }
 
 // ─── Scanner / bot rejection ──────────────────────────────────────
@@ -409,21 +393,37 @@ async function handleHistory(env: Env, appName: string): Promise<Response> {
 // ─── Admin handlers ───────────────────────────────────────────────
 
 async function handleAdmin(request: Request, env: Env, path: string): Promise<Response> {
-  // Admin UI (GET /admin) — serves HTML, auth handled by browser basic auth prompt
+  // Admin UI (GET /admin): the admin page, or the login form
   if ((path === '/admin' || path === '/admin/') && request.method === 'GET') {
-    if (!checkAdminAuth(request, env)) {
-      return new Response('Unauthorized', {
-        status: 401,
-        headers: { 'WWW-Authenticate': 'Basic realm="Admin"' },
-      })
-    }
+    if (!(await isAdmin(request, env))) return loginPage(env)
     return adminPage(env, configuredChannels(env).map((c) => c.name))
+  }
+
+  // POST /admin/login — password form; sets the session cookie
+  if (path === '/admin/login' && request.method === 'POST') {
+    const form = await request.formData()
+    const next = String(form.get('next') || '')
+    if (!(await passwordMatches(String(form.get('password') || ''), env))) {
+      await new Promise((r) => setTimeout(r, 1000)) // slows down guessing
+      return loginPage(env, { error: true, next, status: 401 })
+    }
+    const hash = /^#[a-z0-9-]{1,60}$/.test(next) ? next : ''
+    return new Response(null, { status: 303, headers: { Location: `/admin${hash}`, 'Set-Cookie': await sessionCookie(env) } })
+  }
+
+  // POST /admin/logout
+  if (path === '/admin/logout' && request.method === 'POST') {
+    if (!sameOrigin(request)) return json({ error: 'Forbidden' }, 403)
+    return new Response(null, { status: 303, headers: { Location: '/admin', 'Set-Cookie': clearedCookie() } })
   }
 
   // Admin API — all require auth
   if (path.startsWith('/admin/api/')) {
-    if (!checkAdminAuth(request, env)) {
-      return json({ error: 'Unauthorized' }, 401)
+    if (!(await isAdmin(request, env))) {
+      return json({ error: 'Your session has ended. Reload the page and log in again' }, 401)
+    }
+    if (!sameOrigin(request)) {
+      return json({ error: 'Forbidden' }, 403)
     }
 
     // GET /admin/api/tokens

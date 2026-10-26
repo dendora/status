@@ -474,16 +474,23 @@ function renderValue(key: string, value: unknown): string {
 
 export function adminPage(env: Env, channels: string[]): Response {
   const body = `
-    <div class="summary"><h1>Admin</h1>
-      <p class="muted">Monitors, heartbeat tokens and alerting.</p></div>
+    <div class="summary">
+      <div class="title-row">
+        <h1>Admin</h1>
+        <form method="post" action="/admin/logout"><button class="btn btn-quiet btn-sm" type="submit">Log out</button></form>
+      </div>
+      <p class="muted">Monitors, heartbeat tokens and alerting.</p>
+    </div>
     <nav class="tabs" aria-label="Admin sections">
       <a href="#monitors">Monitors</a><a href="#tokens">Tokens</a><a href="#alerts">Alerts</a>
     </nav>
 
     <section class="panel tab-panel" id="monitors" aria-labelledby="monitors-h">
-      <h2 id="monitors-h" class="panel-title">Ping monitors</h2>
+      <div class="panel-head">
+        <h2 id="monitors-h" class="panel-title">Ping monitors</h2>
+        <button class="btn btn-quiet btn-sm" type="button" id="run-checks">Run checks now</button>
+      </div>
       <p class="muted small">The worker requests each URL every 5 minutes. A monitor counts as down after ${esc(env.CONFIRM_CHECKS || '2')} failed checks in a row.</p>
-      <div class="actions"><button class="btn btn-quiet" type="button" id="run-checks">Run checks now</button></div>
       <details class="disclosure" id="monitor-details">
         <summary><span id="monitor-form-title">Add a monitor</span><span class="faint small">Status code, text, JSON, response time and TLS checks</span></summary>
         <form id="monitor-form" class="form" novalidate>
@@ -533,6 +540,25 @@ export function adminPage(env: Env, channels: string[]): Response {
     </section>`
 
   return page({ title: 'Admin', body, env, script: ADMIN_JS })
+}
+
+export function loginPage(env: Env, opts: { error?: boolean; next?: string; status?: number } = {}): Response {
+  const body = `
+    <div class="summary">
+      <h1>Admin</h1>
+      <p class="muted">Log in to manage monitors, heartbeat tokens and alerts.</p>
+    </div>
+    <section class="panel login">
+      <form class="login-form" method="post" action="/admin/login">
+        <input type="text" name="username" value="admin" autocomplete="username" hidden>
+        <input type="hidden" name="next" id="next" value="${esc(opts.next || '')}">
+        <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required autofocus${opts.error ? ' aria-invalid="true" aria-describedby="login-error"' : ''}></label>
+        <button class="btn" type="submit">Log in</button>
+      </form>
+      ${opts.error ? '<p class="form-msg error" id="login-error" role="alert">Wrong password. Try again.</p>' : ''}
+    </section>`
+  const keepHash = `var n = document.getElementById('next'); if (!n.value) n.value = location.hash;`
+  return page({ title: 'Log in', body, env, script: keepHash, status_code: opts.status ?? 200 })
 }
 
 // ─── Formatting ───────────────────────────────────────────────────
@@ -640,6 +666,11 @@ code { font: 0.8125rem/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; 
 .panel-title { font-size: 0.9375rem; font-weight: 600; }
 .panel > .panel-title { margin-bottom: 0.875rem; }
 .panel > .muted.small { margin: -0.375rem 0 1rem; max-width: 46rem; }
+.title-row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+.login { max-width: 26rem; }
+.login-form { display: flex; flex-wrap: wrap; align-items: end; gap: 0.75rem; }
+.login-form .field { flex: 1 1 12rem; }
+.login .form-msg { margin-bottom: 0; }
 .empty-panel { display: grid; gap: 1rem; }
 
 .tag { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.8125rem; font-weight: 600; white-space: nowrap; }
@@ -825,6 +856,7 @@ const ADMIN_JS = `
     if (body) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
     return fetch(path, opts).then(function (res) {
       return res.json().catch(function () { return {}; }).then(function (data) {
+        if (res.status === 401) { location.reload(); throw new Error('Logged out'); }
         if (!res.ok) throw new Error(data.error || ('Request failed (' + res.status + ')'));
         return data;
       });

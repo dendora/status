@@ -45,11 +45,11 @@ Set these in `wrangler.toml` under `[vars]`:
 Secrets (set via `wrangler secret put`):
 | Secret | Description |
 |---|---|
-| `ADMIN_PASSWORD` | Password for the admin UI at `/admin` (username: `admin`) |
+| `ADMIN_PASSWORD` | Password for the admin page at `/admin`. Changing it logs every session out |
 
 ## Token Management
 
-Tokens are managed via the admin UI at `/admin` (HTTP Basic Auth, username: `admin`).
+Tokens are managed on the admin page at `/admin`. Log in with `ADMIN_PASSWORD`; the session lasts 30 days. Scripts can call the admin API (`/admin/api/...`) with HTTP Basic auth instead (any username, the admin password).
 
 - Create tokens with a label (e.g. "foundrypulse", "dendora-web")
 - Each token is shown once on creation — copy it immediately

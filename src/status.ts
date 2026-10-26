@@ -81,16 +81,18 @@ export async function runPing(monitor: PingMonitor, ssl: TargetState['ssl'], ssl
   let body = ''
   try {
     const start = Date.now()
-    const res = await fetch(monitor.url, {
-      method: 'GET',
-      headers: { 'User-Agent': 'heartbeat-status-monitor/1.0' },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(15_000),
+    await withTimeout(15_000, async (signal) => {
+      const res = await fetch(monitor.url, {
+        method: 'GET',
+        headers: { 'User-Agent': 'heartbeat-status-monitor/1.0' },
+        redirect: 'follow',
+        signal,
+      })
+      if (monitor.contentMatch || monitor.jsonPath) body = await res.text()
+      else await res.body?.cancel()
+      result.latencyMs = Date.now() - start
+      result.statusCode = res.status
     })
-    if (monitor.contentMatch || monitor.jsonPath) body = await res.text()
-    else await res.body?.cancel()
-    result.latencyMs = Date.now() - start
-    result.statusCode = res.status
   } catch (err: unknown) {
     return fail('error', err instanceof Error ? err.message : 'Fetch failed')
   }
@@ -146,11 +148,11 @@ export async function refreshSsl(monitor: PingMonitor, prev: TargetState['ssl'],
   const wildcard = '*.' + host.split('.').slice(1).join('.')
   const checkedAt = new Date(now).toISOString()
   try {
-    const res = await fetch(`https://crt.sh/?q=${encodeURIComponent(host)}&output=json&exclude=expired`, {
-      signal: AbortSignal.timeout(20_000),
+    const certs = await withTimeout(20_000, async (signal) => {
+      const res = await fetch(`https://crt.sh/?q=${encodeURIComponent(host)}&output=json&exclude=expired`, { signal })
+      if (!res.ok) throw new Error(`crt.sh answered ${res.status}`)
+      return (await res.json()) as { name_value: string; not_after: string }[]
     })
-    if (!res.ok) throw new Error(`crt.sh answered ${res.status}`)
-    const certs = (await res.json()) as { name_value: string; not_after: string }[]
     const expiries = certs
       .filter((c) => c.name_value.split('\n').some((n) => n === host || n === wildcard))
       .map((c) => new Date(c.not_after + 'Z').getTime())
@@ -158,6 +160,21 @@ export async function refreshSsl(monitor: PingMonitor, prev: TargetState['ssl'],
     return { expiresAt: new Date(Math.max(...expiries)).toISOString(), checkedAt }
   } catch (err: unknown) {
     return { ...prev, checkedAt, error: err instanceof Error ? err.message : 'Lookup failed' }
+  }
+}
+
+/**
+ * Aborts `fn` after `ms` and clears the timer when it settles.
+ * `AbortSignal.timeout()` leaves its timer running, which keeps the
+ * invocation open for the full timeout even after a fast response.
+ */
+async function withTimeout<T>(ms: number, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new Error(`Timed out after ${ms / 1000} s`)), ms)
+  try {
+    return await fn(controller.signal)
+  } finally {
+    clearTimeout(timer)
   }
 }
 

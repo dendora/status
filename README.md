@@ -59,7 +59,7 @@ Tokens are managed on the admin page at `/admin`. Log in with `ADMIN_PASSWORD`; 
 
 ## Monitoring, uptime and alerts
 
-Every 5 minutes the worker checks each ping monitor and evaluates every heartbeat app. The rounds run from a Durable Object alarm (`src/scheduler.ts`); the `*/5` cron stays configured as a second trigger, and rounds closer than 4 minutes apart are skipped, so normally the alarm runs them and the cron finds nothing to do. Workers Logs (observability) is on: count `scheduled` and `alarm` events there, not in the GraphQL `workersInvocationsScheduled` dataset, which went stale in October 2026 while the crons kept firing. The admin page shows when the last automatic round ran.
+Every 5 minutes the worker checks each ping monitor and evaluates every heartbeat app. The rounds run from a Durable Object alarm (`src/scheduler.ts`); the `*/5` cron stays configured as a second trigger, and rounds closer than 4 minutes apart are skipped, so normally the alarm runs them and the cron finds nothing to do. Why both: this worker's own `*/5` cron was silent from about 23 Oct 2026 until a different expression was registered on 26 Oct, while other Workers' crons on the account kept firing. Workers Logs (observability) is on: count `scheduled` and `alarm` events there, not in the GraphQL `workersInvocationsScheduled` dataset, which showed no runs account-wide from 20 Oct even for crons that fired. The admin page shows when the last automatic round ran.
 
 
 - **Statuses:** `up`, `degraded` (slow response or TLS certificate close to expiry) and `down` (wrong status code, missing text, failed JSON check, no heartbeat within the stale threshold, or `database.status: "error"` in the payload).

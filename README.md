@@ -59,7 +59,8 @@ Tokens are managed on the admin page at `/admin`. Log in with `ADMIN_PASSWORD`; 
 
 ## Monitoring, uptime and alerts
 
-The cron (every 5 minutes) checks each ping monitor and evaluates every heartbeat app:
+Every 5 minutes the worker checks each ping monitor and evaluates every heartbeat app. The rounds run from a Durable Object alarm (`src/scheduler.ts`), because Cloudflare Cron Triggers stopped firing on this account in October 2026. The cron stays configured as a second trigger; rounds closer than 4 minutes apart are skipped. The admin page shows when the last automatic round ran.
+
 
 - **Statuses:** `up`, `degraded` (slow response or TLS certificate close to expiry) and `down` (wrong status code, missing text, failed JSON check, no heartbeat within the stale threshold, or `database.status: "error"` in the payload).
 - **Ping checks:** expected status code, text the body must contain, a JSON path that must exist or equal a value (e.g. `db.ok` = `true`), a latency limit, and TLS expiry. Workers can't see the served certificate, so expiry comes from Certificate Transparency logs (crt.sh) once a day and is the latest certificate issued for the host.

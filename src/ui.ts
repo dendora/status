@@ -22,11 +22,12 @@ export interface Target {
   state: TargetState | null
   status: Health
   reason?: string
+  paused?: boolean
 }
 
-export function toTarget(id: string, data: AppData, state: TargetState | null, env: Env): Target {
-  const { status, reason } = evaluate(data.latest, env)
-  return { id, data, state, status, reason }
+export function toTarget(id: string, data: AppData, state: TargetState | null, env: Env, paused = false): Target {
+  const { status, reason } = evaluate(data.latest, env, { paused })
+  return { id, data, state, status, reason, paused }
 }
 
 const STATUS_LABEL: Record<Health, string> = { up: 'Up', degraded: 'Degraded', down: 'Down' }
@@ -166,7 +167,7 @@ function targetRow(t: Target, withReason: boolean): string {
   const ping = pingOf(latest)
   const payload = latest.payload as Record<string, any>
   const kind = ping
-    ? `Ping${ping.latencyMs ? `, ${ping.latencyMs} ms` : ''}`
+    ? `Ping${t.paused ? ', paused' : ping.latencyMs ? `, ${ping.latencyMs} ms` : ''}`
     : `Heartbeat${payload.app?.version ? `, v${esc(String(payload.app.version))}` : ''}`
   const bars = dailyBars(t.state, 30)
   const pct = t.state ? uptimePct(uptimeWindow(t.state, Date.now() - 30 * DAY_MS, Date.now())) : null
@@ -482,6 +483,7 @@ export function adminPage(env: Env, channels: string[]): Response {
     <section class="panel tab-panel" id="monitors" aria-labelledby="monitors-h">
       <h2 id="monitors-h" class="panel-title">Ping monitors</h2>
       <p class="muted small">The worker requests each URL every 5 minutes. A monitor counts as down after ${esc(env.CONFIRM_CHECKS || '2')} failed checks in a row.</p>
+      <div class="actions"><button class="btn btn-quiet" type="button" id="run-checks">Run checks now</button></div>
       <details class="disclosure" id="monitor-details">
         <summary><span id="monitor-form-title">Add a monitor</span><span class="faint small">Status code, text, JSON, response time and TLS checks</span></summary>
         <form id="monitor-form" class="form" novalidate>
@@ -960,6 +962,16 @@ const ADMIN_JS = `
       return loadMonitors();
     }).catch(failTo('monitor-msg'))
       .finally(function () { btn.disabled = false; if (btn.textContent === 'Saving…') btn.textContent = label; });
+  });
+
+  $('run-checks').addEventListener('click', function () {
+    var btn = this;
+    btn.disabled = true; btn.textContent = 'Checking…';
+    api('POST', '/admin/api/run-checks').then(function (r) {
+      setMsg($('monitor-msg'), 'Checked ' + r.monitors + (r.monitors === 1 ? ' monitor' : ' monitors') + ' and ' + r.apps + (r.apps === 1 ? ' app' : ' apps') + '; ' + r.changes + (r.changes === 1 ? ' status change.' : ' status changes.'));
+      return loadAlerts();
+    }).catch(failTo('monitor-msg'))
+      .finally(function () { btn.disabled = false; btn.textContent = 'Run checks now'; });
   });
 
   // ── Tokens ──

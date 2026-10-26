@@ -188,49 +188,55 @@ export default {
   },
 
   async scheduled(_event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
-    const monitors = await getMonitorIndex(env)
-    const monitorIds = new Set(monitors.map((m) => m.id))
-    const confirm = Math.max(1, int(env.CONFIRM_CHECKS, 2))
-    const sslWarnDays = int(env.SSL_WARN_DAYS, 14)
-    const events: AlertEvent[] = []
-
-    // Ping monitors
-    await Promise.allSettled(monitors.filter((m) => m.enabled).map(async (monitor) => {
-      const state = await getState(env, monitor.id)
-      const ssl = await refreshSsl(monitor, state?.ssl, Date.now())
-      const result = await runPing(monitor, ssl, sslWarnDays)
-      const now = new Date().toISOString()
-
-      const stored: StoredHeartbeat = {
-        payload: { app: { name: monitor.name, version: 'ping' }, timestamp: now, monitor: result },
-        receivedAt: now,
-        ip: null,
-      }
-      const existing = await env.HEARTBEAT_KV.get(kvKeys.app(monitor.id))
-      const appData = appendRecord(existing ? JSON.parse(existing) : null, stored, env)
-      await env.HEARTBEAT_KV.put(kvKeys.app(monitor.id), JSON.stringify(appData))
-
-      const event = await track(env, target(env, monitor.id, 'ping', monitor.url), evaluate(stored, env), confirm, {
-        ssl,
-        statusCode: result.statusCode || undefined,
-        latencyMs: result.latencyMs || undefined,
-      })
-      if (event) events.push(event)
-    }))
-
-    // Heartbeat apps: staleness is already a time threshold, so no extra confirmation
-    const apps = (await getApps(env)).filter((id) => !monitorIds.has(id))
-    await Promise.allSettled(apps.map(async (id) => {
-      const raw = await env.HEARTBEAT_KV.get(kvKeys.app(id))
-      if (!raw) return
-      const { latest }: AppData = JSON.parse(raw)
-      const event = await track(env, target(env, id, 'heartbeat'), evaluate(latest, env), 1)
-      if (event) events.push(event)
-    }))
-
-    // One at a time: each dispatch appends to the shared alert log
-    for (const event of events) await dispatchAlert(env, event)
+    await runChecks(env)
   },
+}
+
+/** One round of checks: the cron runs it, and the admin "Run checks now" button */
+async function runChecks(env: Env): Promise<{ monitors: number; apps: number; changes: number }> {
+  const monitors = await getMonitorIndex(env)
+  const monitorIds = new Set(monitors.map((m) => m.id))
+  const confirm = Math.max(1, int(env.CONFIRM_CHECKS, 2))
+  const sslWarnDays = int(env.SSL_WARN_DAYS, 14)
+  const events: AlertEvent[] = []
+
+  // Ping monitors
+  await Promise.allSettled(monitors.filter((m) => m.enabled).map(async (monitor) => {
+    const state = await getState(env, monitor.id)
+    const ssl = await refreshSsl(monitor, state?.ssl, Date.now())
+    const result = await runPing(monitor, ssl, sslWarnDays)
+    const now = new Date().toISOString()
+
+    const stored: StoredHeartbeat = {
+      payload: { app: { name: monitor.name, version: 'ping' }, timestamp: now, monitor: result },
+      receivedAt: now,
+      ip: null,
+    }
+    const existing = await env.HEARTBEAT_KV.get(kvKeys.app(monitor.id))
+    const appData = appendRecord(existing ? JSON.parse(existing) : null, stored, env)
+    await env.HEARTBEAT_KV.put(kvKeys.app(monitor.id), JSON.stringify(appData))
+
+    const event = await track(env, target(env, monitor.id, 'ping', monitor.url), evaluate(stored, env), confirm, {
+      ssl,
+      statusCode: result.statusCode || undefined,
+      latencyMs: result.latencyMs || undefined,
+    })
+    if (event) events.push(event)
+  }))
+
+  // Heartbeat apps: staleness is already a time threshold, so no extra confirmation
+  const apps = (await getApps(env)).filter((id) => !monitorIds.has(id))
+  await Promise.allSettled(apps.map(async (id) => {
+    const raw = await env.HEARTBEAT_KV.get(kvKeys.app(id))
+    if (!raw) return
+    const { latest }: AppData = JSON.parse(raw)
+    const event = await track(env, target(env, id, 'heartbeat'), evaluate(latest, env), 1)
+    if (event) events.push(event)
+  }))
+
+  // One at a time: each dispatch appends to the shared alert log
+  for (const event of events) await dispatchAlert(env, event)
+  return { monitors: monitors.filter((m) => m.enabled).length, apps: apps.length, changes: events.length }
 }
 
 function target(env: Env, id: string, type: AlertEvent['target']['type'], url?: string): AlertEvent['target'] {
@@ -539,6 +545,11 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
       return json({ ok: true, deleted: monitorId })
     }
 
+    // POST /admin/api/run-checks — run one round of checks now
+    if (path === '/admin/api/run-checks' && request.method === 'POST') {
+      return json(await runChecks(env))
+    }
+
     // ─── Alerts ─────────────────────────────────────────────────
 
     // GET /admin/api/alerts — recent alert events
@@ -582,10 +593,11 @@ async function getApps(env: Env): Promise<string[]> {
 // ─── HTML pages ───────────────────────────────────────────────────
 
 async function handleDashboard(env: Env): Promise<Response> {
-  const [apps, alerts] = await Promise.all([getApps(env), getAlertLog(env)])
+  const [apps, alerts, monitors] = await Promise.all([getApps(env), getAlertLog(env), getMonitorIndex(env)])
+  const paused = new Set(monitors.filter((m) => !m.enabled).map((m) => m.id))
   const targets = await Promise.all(apps.map(async (id) => {
     const [raw, state] = await Promise.all([env.HEARTBEAT_KV.get(kvKeys.app(id)), getState(env, id)])
-    return raw ? toTarget(id, JSON.parse(raw), state, env) : null
+    return raw ? toTarget(id, JSON.parse(raw), state, env, paused.has(id)) : null
   }))
   return dashboardPage(env, targets.filter((t) => t !== null), alerts)
 }
@@ -597,7 +609,8 @@ async function handleAppPage(env: Env, appName: string): Promise<Response> {
     getMonitorIndex(env),
   ])
   if (!raw) return missingAppPage(env, appName)
-  return appPage(env, toTarget(appName, JSON.parse(raw), state, env), monitors.find((m) => m.id === appName))
+  const monitor = monitors.find((m) => m.id === appName)
+  return appPage(env, toTarget(appName, JSON.parse(raw), state, env, monitor ? !monitor.enabled : false), monitor)
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────

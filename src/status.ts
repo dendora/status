@@ -7,6 +7,8 @@ import { alertKind } from './alerts'
 import type { AppData, Env, Health, Incident, PingMonitor, PingResult, StoredHeartbeat, TargetState } from './types'
 
 const DAY_MS = 24 * 60 * 60 * 1000
+/** Three missed 5-minute cron runs */
+const CHECK_STALE_MINUTES = 15
 const INCIDENT_RETENTION_DAYS = 90
 
 export const kvKeys = {
@@ -36,9 +38,13 @@ export function pingOf(stored: StoredHeartbeat): PingResult | undefined {
 }
 
 /** Current health of an app or monitor from its latest record */
-export function evaluate(stored: StoredHeartbeat, env: Env, now = Date.now()): Observed {
+export function evaluate(stored: StoredHeartbeat, env: Env, opts: { paused?: boolean } = {}, now = Date.now()): Observed {
   const ping = pingOf(stored)
   if (ping) {
+    // An old result means the checks themselves stopped, so it can't count as up
+    if (!opts.paused && now - Date.parse(stored.receivedAt) > CHECK_STALE_MINUTES * 60_000) {
+      return { status: 'down', reason: `No check in the last ${CHECK_STALE_MINUTES} min; scheduled checks may not be running` }
+    }
     if (ping.status === 'healthy') return { status: 'up' }
     return { status: ping.status === 'degraded' ? 'degraded' : 'down', reason: ping.error }
   }

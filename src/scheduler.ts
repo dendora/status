@@ -1,8 +1,8 @@
 /**
  * Scheduler: runs a round of checks every 5 minutes from a Durable Object
- * alarm, independent of Cron Triggers (which stopped firing on this account
- * in October 2026). The cron still calls in as a second trigger; rounds
- * closer than 4 minutes apart are skipped, so both together don't double up.
+ * alarm, so checks don't depend on Cron Triggers alone. The cron still calls
+ * in as a second trigger (it fires, about a minute late); rounds closer than
+ * 4 minutes apart are skipped, so both together don't double up.
  *
  * The alarm chain starts on the first `ensure()` call (dashboard views,
  * heartbeats, the cron) and re-arms itself before every round.

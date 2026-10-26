@@ -59,7 +59,7 @@ Tokens are managed on the admin page at `/admin`. Log in with `ADMIN_PASSWORD`; 
 
 ## Monitoring, uptime and alerts
 
-Every 5 minutes the worker checks each ping monitor and evaluates every heartbeat app. The rounds run from a Durable Object alarm (`src/scheduler.ts`), because Cloudflare Cron Triggers stopped firing on this account in October 2026. The cron stays configured as a second trigger; rounds closer than 4 minutes apart are skipped. The admin page shows when the last automatic round ran.
+Every 5 minutes the worker checks each ping monitor and evaluates every heartbeat app. The rounds run from a Durable Object alarm (`src/scheduler.ts`); the `*/5` cron stays configured as a second trigger, and rounds closer than 4 minutes apart are skipped, so normally the alarm runs them and the cron finds nothing to do. Workers Logs (observability) is on: count `scheduled` and `alarm` events there, not in the GraphQL `workersInvocationsScheduled` dataset, which went stale in October 2026 while the crons kept firing. The admin page shows when the last automatic round ran.
 
 
 - **Statuses:** `up`, `degraded` (slow response or TLS certificate close to expiry) and `down` (wrong status code, missing text, failed JSON check, no heartbeat within the stale threshold, or `database.status: "error"` in the payload).

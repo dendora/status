@@ -1,5 +1,5 @@
 {
-  "name": "heartbeat-status",
+  "name": "status",
   "version": "0.1.0",
   "private": true,
   "scripts": {

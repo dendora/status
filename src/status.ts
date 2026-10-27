@@ -84,7 +84,7 @@ export async function runPing(monitor: PingMonitor, ssl: TargetState['ssl'], ssl
     await withTimeout(15_000, async (signal) => {
       const res = await fetch(monitor.url, {
         method: 'GET',
-        headers: { 'User-Agent': 'heartbeat-status-monitor/1.0' },
+        headers: { 'User-Agent': 'dendora-status-monitor/1.0' },
         redirect: 'follow',
         signal,
       })

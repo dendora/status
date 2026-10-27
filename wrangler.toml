@@ -1,4 +1,4 @@
-name = "heartbeat-status"
+name = "status"
 main = "src/index.ts"
 compatibility_date = "2025-01-01"
 account_id = "1fdf8765193b637077421c8e9e090ea0"

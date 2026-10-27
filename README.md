@@ -1,4 +1,4 @@
-# heartbeat-status
+# status
 
 Generic multi-tenant heartbeat receiver and status dashboard, deployed as a [Cloudflare Worker](https://workers.cloudflare.com/) with KV storage.
 

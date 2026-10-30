@@ -51,13 +51,19 @@ Secrets (set via `wrangler secret put`):
 
 ## Token Management
 
-Tokens are managed on the admin page at `/admin`. Log in with `ADMIN_PASSWORD`; the session lasts 30 days.
+Tokens are managed on the admin page at `/admin` (the "Sign in" button in the header), under Heartbeats. Sign in with `ADMIN_PASSWORD`; the session lasts 30 days.
 
 - Create tokens with a label (e.g. "foundrypulse", "dendora-web")
-- Each token is shown once on creation — copy it immediately
+- Each token is shown once on creation — copy it immediately. The admin API never returns it again; rows are addressed by the token's SHA-256
 - Delete tokens anytime; apps using deleted tokens will get 401
 - Tokens are stored in KV — no redeploy needed to add/remove
 - If no tokens exist, all heartbeats are accepted (first-run mode)
+
+## Public and private
+
+The dashboard, app pages and the `/api/:app/status` and `/api/:app/history` JSON are public, but show only the check result. The source IP, the app's own heartbeat payload (server, config, database sections) and a monitor's settings appear only to a signed-in viewer; the session cookie covers the whole site for that.
+
+An app or monitor marked private (Make private on the admin page, stored in KV under `config:private`) disappears from the public dashboard, status-change list and `/api/apps`; its page and JSON answer 404 unless you are signed in.
 
 ## Monitoring, uptime and alerts
 
@@ -65,7 +71,7 @@ Every 5 minutes the worker checks each ping monitor and evaluates every heartbea
 
 
 - **Statuses:** `up`, `degraded` (slow response or TLS certificate close to expiry) and `down` (wrong status code, missing text, failed JSON check, no heartbeat within the stale threshold, or `database.status: "error"` in the payload).
-- **Ping checks:** expected status code, text the body must contain, a JSON path that must exist or equal a value (e.g. `db.ok` = `true`), a latency limit, and TLS expiry. Workers can't see the served certificate, so expiry comes from Certificate Transparency logs (crt.sh) once a day and is the latest certificate issued for the host.
+- **Ping checks:** expected status code, text the body must contain, a JSON path that must exist or equal a value (e.g. `db.ok` = `true`), a latency limit, and TLS expiry. Workers can't see the served certificate, so expiry comes from Certificate Transparency logs (Cert Spotter) once a day, an hour after a failed lookup, and is the latest certificate issued for the host.
 - **Missed checks:** a monitor whose last result is older than 15 minutes shows as down ("scheduled checks may not be running"), so a stopped cron is visible on the dashboard. Paused monitors keep their last result. "Run checks now" on the admin page (`POST /admin/api/run-checks`) runs one round of checks by hand.
 - **Confirmation:** a monitor goes down only after `CONFIRM_CHECKS` failed checks in a row and recovers after one good check. Heartbeat apps change status as soon as the threshold passes.
 - **Uptime:** each status change opens or closes an incident (kept 90 days) under `state:<app>`. The dashboard shows 30 daily bars and 30-day uptime; app pages add 24-hour and 7-day figures, response times and incidents. State is written only when it changes, to keep KV writes low.
@@ -144,7 +150,7 @@ curl -X POST https://status.example.com/api/my-app/heartbeat \
 GET /api/:app/status
 ```
 
-Returns the latest heartbeat payload with `status: "healthy" | "stale"`.
+Returns `status: "healthy" | "stale"` and the time of the latest heartbeat. The payload and source IP are included only for a signed-in viewer.
 
 ### Get history
 
@@ -152,7 +158,7 @@ Returns the latest heartbeat payload with `status: "healthy" | "stale"`.
 GET /api/:app/history
 ```
 
-Returns the last N heartbeat entries (configurable via `MAX_HISTORY`).
+Returns the last N heartbeat entries (configurable via `MAX_HISTORY`), reduced like `/status` unless you are signed in.
 
 ### List apps
 
@@ -160,7 +166,7 @@ Returns the last N heartbeat entries (configurable via `MAX_HISTORY`).
 GET /api/apps
 ```
 
-Returns all registered app names.
+Returns all registered app names, without private ones unless you are signed in.
 
 ### Dashboard
 

@@ -7,6 +7,7 @@ import { alertKind } from './alerts'
 import type { AppData, Env, Health, Incident, PingMonitor, PingResult, StoredHeartbeat, TargetState } from './types'
 
 const DAY_MS = 24 * 60 * 60 * 1000
+const HOUR_MS = 60 * 60 * 1000
 /** Three missed 5-minute cron runs */
 const CHECK_STALE_MINUTES = 15
 const INCIDENT_RETENTION_DAYS = 90
@@ -18,6 +19,8 @@ export const kvKeys = {
   token: (token: string) => `token:${token}`,
   tokenIndex: 'tokens:index',
   monitorIndex: 'monitors:index',
+  /** Ids of apps and monitors shown only to a signed-in viewer */
+  privateIds: 'config:private',
 }
 
 export function int(value: string | undefined, fallback: number): number {
@@ -137,25 +140,26 @@ export function checkJson(body: string, path: string, expect?: string): string |
 
 /**
  * Latest expiry of a certificate covering the host, from Certificate
- * Transparency logs (Workers can't see the served certificate). Checked
- * once a day; a lookup failure keeps the previous answer.
+ * Transparency logs via Cert Spotter (Workers can't see the served
+ * certificate; crt.sh timed out and missed certificates). Checked once a day,
+ * retried after an hour when a lookup fails; a failure keeps the previous answer.
  */
 export async function refreshSsl(monitor: PingMonitor, prev: TargetState['ssl'], now: number): Promise<TargetState['ssl']> {
   if (!monitor.checkSsl || !monitor.url.startsWith('https://')) return undefined
-  if (prev && now - new Date(prev.checkedAt).getTime() < DAY_MS) return prev
+  if (prev && now - new Date(prev.checkedAt).getTime() < (prev.error ? HOUR_MS : DAY_MS)) return prev
 
   const host = new URL(monitor.url).hostname
   const wildcard = '*.' + host.split('.').slice(1).join('.')
   const checkedAt = new Date(now).toISOString()
   try {
     const certs = await withTimeout(20_000, async (signal) => {
-      const res = await fetch(`https://crt.sh/?q=${encodeURIComponent(host)}&output=json&exclude=expired`, { signal })
-      if (!res.ok) throw new Error(`crt.sh answered ${res.status}`)
-      return (await res.json()) as { name_value: string; not_after: string }[]
+      const res = await fetch(`https://api.certspotter.com/v1/issuances?domain=${encodeURIComponent(host)}&expand=dns_names`, { signal })
+      if (!res.ok) throw new Error(`Cert Spotter answered ${res.status}`)
+      return (await res.json()) as { dns_names: string[]; not_after: string }[]
     })
     const expiries = certs
-      .filter((c) => c.name_value.split('\n').some((n) => n === host || n === wildcard))
-      .map((c) => new Date(c.not_after + 'Z').getTime())
+      .filter((c) => c.dns_names.some((n) => n === host || n === wildcard))
+      .map((c) => new Date(c.not_after).getTime())
     if (!expiries.length) throw new Error('No certificate found in CT logs')
     return { expiresAt: new Date(Math.max(...expiries)).toISOString(), checkedAt }
   } catch (err: unknown) {

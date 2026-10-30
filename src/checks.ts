@@ -20,6 +20,11 @@ export async function getMonitorIndex(env: Env): Promise<PingMonitor[]> {
   return data ? JSON.parse(data) : []
 }
 
+export async function getPrivateIds(env: Env): Promise<Set<string>> {
+  const data = await env.HEARTBEAT_KV.get(kvKeys.privateIds)
+  return new Set(data ? (JSON.parse(data) as string[]) : [])
+}
+
 export async function getApps(env: Env): Promise<string[]> {
   const list = await env.HEARTBEAT_KV.list({ prefix: 'heartbeat:' })
   const apps = new Set<string>()

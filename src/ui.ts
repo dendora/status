@@ -19,16 +19,28 @@ const DAY_MS = 24 * 60 * 60 * 1000
 
 export interface Target {
   id: string
+  /** Display name: the monitor's name, or the name the app reports */
+  label: string
   data: AppData
   state: TargetState | null
   status: Health
   reason?: string
+  monitor?: PingMonitor
   paused?: boolean
+  /** Shown only to signed-in viewers */
+  hidden?: boolean
 }
 
-export function toTarget(id: string, data: AppData, state: TargetState | null, env: Env, paused = false): Target {
+export function toTarget(id: string, data: AppData, state: TargetState | null, env: Env, monitor?: PingMonitor, hidden = false): Target {
+  const paused = monitor ? !monitor.enabled : false
   const { status, reason } = evaluate(data.latest, env, { paused })
-  return { id, data, state, status, reason, paused }
+  const appName = (data.latest.payload as Record<string, any>).app?.name
+  const label = monitor?.name || (typeof appName === 'string' && appName) || id
+  return { id, label, data, state, status, reason, monitor, paused, hidden }
+}
+
+function hostOf(url: string): string {
+  try { return new URL(url).host } catch { return url }
 }
 
 const STATUS_LABEL: Record<Health, string> = { up: 'Up', degraded: 'Degraded', down: 'Down' }
@@ -46,6 +58,10 @@ interface PageOptions {
   status_code?: number
   /** Page script, runs after the shared client script */
   script?: string
+  /** The viewer has a session: private details show, and the page is never cached */
+  signedIn?: boolean
+  /** Sign-in and admin pages: no admin link in the header */
+  adminArea?: boolean
 }
 
 export function page(opts: PageOptions): Response {
@@ -61,14 +77,15 @@ export function page(opts: PageOptions): Response {
   <meta name="theme-color" content="#f3f5f4" media="(prefers-color-scheme: light)">
   <title>${esc(opts.title)}${opts.title === siteTitle ? '' : ` – ${esc(siteTitle)}`}</title>
   <link rel="icon" href="${icon}" type="image/svg+xml">
+  <link rel="preload" href="/fonts/instrument-serif-regular.woff2" as="font" type="font/woff2" crossorigin>
   <style>${CSS}</style>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
   <header class="top">
     <div class="wrap top-row">
-      <a class="brand" href="/">${MARK}<span>${esc(siteTitle)}</span></a>
-      <a class="top-link" href="/admin">Admin</a>
+      <a class="brand" href="/"><img class="logo" src="/logo.svg" alt="" width="26" height="25"><span>${esc(siteTitle)}</span></a>
+      ${opts.adminArea ? '' : `<a class="btn btn-quiet btn-sm" href="/admin">${opts.signedIn ? 'Manage' : 'Sign in'}</a>`}
     </div>
   </header>
   <main id="main" class="wrap">${opts.body}</main>
@@ -78,11 +95,9 @@ export function page(opts: PageOptions): Response {
 </html>`
   return new Response(html, {
     status: opts.status_code ?? 200,
-    headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    headers: { 'Content-Type': 'text/html; charset=utf-8', ...(opts.signedIn ? { 'Cache-Control': 'private, no-store' } : {}) },
   })
 }
-
-const MARK = `<svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7"/><path d="M4.5 17h6l2.5-7 4.5 13 2.5-8h7.5"/></svg>`
 
 export function faviconFor(svg: string, status: string): string | null {
   const colours: Record<string, string> = { degraded: '#f2b33d', down: '#ff6b5e' }
@@ -104,7 +119,7 @@ function footer(env: Env): string {
 
 // ─── Dashboard ────────────────────────────────────────────────────
 
-export function dashboardPage(env: Env, targets: Target[], alerts: AlertLogEntry[]): Response {
+export function dashboardPage(env: Env, targets: Target[], alerts: AlertLogEntry[], signedIn: boolean): Response {
   const sorted = [...targets].sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || a.id.localeCompare(b.id))
   const issues = sorted.filter((t) => t.status !== 'up')
   const healthy = sorted.filter((t) => t.status === 'up')
@@ -117,12 +132,13 @@ export function dashboardPage(env: Env, targets: Target[], alerts: AlertLogEntry
   else if (!issues.length) headline = targets.length === 1 ? 'Everything is up' : `All ${targets.length} systems are up`
   else headline = [down && `${down} ${down === 1 ? 'system' : 'systems'} down`, degraded && `${degraded} degraded`].filter(Boolean).join(', ')
 
-  const staleMinutes = env.STALE_THRESHOLD_MINUTES || '60'
+  const lastCheck = targets.map((t) => t.data.latest.receivedAt).sort().at(-1)
+  const labels = new Map(targets.map((t) => [t.id, t.label]))
   const body = targets.length
     ? `
     <div class="summary ${worst}">
       <h1>${headline}</h1>
-      <p class="muted">${issues.length ? `${healthy.length} of ${targets.length} up. ` : ''}Monitors are checked every 5 minutes; an app counts as down after ${esc(staleMinutes)} minutes without a heartbeat. This page refreshes every minute.</p>
+      <p class="muted">${issues.length ? `${healthy.length} of ${targets.length} up. ` : ''}${lastCheck ? `Last check ${relTime(lastCheck)}.` : ''}</p>
     </div>
     ${issues.length ? `
     <section class="panel" aria-labelledby="issues-h">
@@ -142,17 +158,16 @@ export function dashboardPage(env: Env, targets: Target[], alerts: AlertLogEntry
     </section>` : ''}
     <section class="panel" aria-labelledby="events-h">
       <h2 id="events-h" class="panel-title">Recent status changes</h2>
-      ${eventList(alerts.filter((a) => a.kind !== 'test').slice(0, 8))}
+      ${eventList(alerts.filter((a) => a.kind !== 'test').slice(0, 8), labels)}
     </section>`
     : `
     <div class="summary">
       <h1>${headline}</h1>
-      <p class="muted">Send a heartbeat from an app, or add a ping monitor in the admin.</p>
     </div>
-    <section class="panel empty-panel">
-      <p>Heartbeats arrive at <code>POST /api/&lt;app&gt;/heartbeat</code> with an <code>X-Heartbeat-Secret</code> token.</p>
-      <p><a class="btn" href="/admin#tokens">Create a token</a> <a class="btn btn-quiet" href="/admin#monitors">Add a monitor</a></p>
-    </section>`
+    ${signedIn ? `<section class="panel empty-panel">
+      <p>Add a ping monitor, or let an app send heartbeats to <code>POST /api/&lt;app&gt;/heartbeat</code> with an <code>X-Heartbeat-Secret</code> token.</p>
+      <p><a class="btn" href="/admin#monitors">Add a monitor</a> <a class="btn btn-quiet" href="/admin#heartbeats">Create a token</a></p>
+    </section>` : ''}`
 
   return page({
     title: issues.length ? `(${issues.length}) ${env.DASHBOARD_TITLE || 'Status'}` : env.DASHBOARD_TITLE || 'Status',
@@ -160,16 +175,13 @@ export function dashboardPage(env: Env, targets: Target[], alerts: AlertLogEntry
     env,
     status: worst,
     live: true,
+    signedIn,
   })
 }
 
 function targetRow(t: Target, withReason: boolean): string {
   const latest = t.data.latest
-  const ping = pingOf(latest)
-  const payload = latest.payload as Record<string, any>
-  const kind = ping
-    ? `Ping${t.paused ? ', paused' : ping.latencyMs ? `, ${ping.latencyMs} ms` : ''}`
-    : `Heartbeat${payload.app?.version ? `, v${esc(String(payload.app.version))}` : ''}`
+  const kind = `${t.monitor ? esc(hostOf(t.monitor.url)) : 'Heartbeat'}${t.paused ? ' <span class="note-tag">paused</span>' : ''}${t.hidden ? ' <span class="note-tag">private</span>' : ''}`
   const bars = dailyBars(t.state, 30)
   const pct = t.state ? uptimePct(uptimeWindow(t.state, Date.now() - 30 * DAY_MS, Date.now())) : null
 
@@ -177,8 +189,10 @@ function targetRow(t: Target, withReason: boolean): string {
     <li class="row">
       <div class="row-main">
         ${statusTag(t.status)}
-        <a class="row-name stretch" href="/${esc(t.id)}">${esc(t.id)}</a>
-        <span class="faint small row-kind">${kind}</span>
+        <span class="row-text">
+          <a class="row-name stretch" href="/${esc(t.id)}">${esc(t.label)}</a>
+          <span class="faint small row-kind">${kind}</span>
+        </span>
       </div>
       ${withReason ? `<p class="row-reason">${problemLine(t)}</p>` : ''}
       <div class="row-meta">
@@ -202,7 +216,7 @@ function statusTag(status: Health): string {
   return `<span class="tag ${status}"><span class="dot" aria-hidden="true"></span>${STATUS_LABEL[status]}</span>`
 }
 
-function eventList(events: AlertLogEntry[]): string {
+function eventList(events: AlertLogEntry[], labels: Map<string, string>): string {
   if (!events.length) return '<p class="faint small">No status changes recorded yet.</p>'
   return `<ul class="events">${events.map((e) => {
     const verb = e.kind === 'recovered' ? 'recovered' : e.kind === 'test' ? 'test event' : `went ${e.status}`
@@ -211,7 +225,7 @@ function eventList(events: AlertLogEntry[]): string {
       <li class="event">
         <span class="dot ${e.status}" aria-hidden="true"></span>
         <div>
-          <p><a href="/${esc(e.target.id)}">${esc(e.target.id)}</a> ${verb}${lasted}</p>
+          <p><a href="/${esc(e.target.id)}">${esc(labels.get(e.target.id) ?? e.target.id)}</a> ${verb}${lasted}</p>
           ${e.reason && e.kind !== 'recovered' ? `<p class="faint small">${esc(e.reason)}</p>` : ''}
         </div>
         ${timeTag(e.at)}
@@ -221,7 +235,8 @@ function eventList(events: AlertLogEntry[]): string {
 
 // ─── App page ─────────────────────────────────────────────────────
 
-export function appPage(env: Env, t: Target, monitor?: PingMonitor): Response {
+export function appPage(env: Env, t: Target, signedIn: boolean): Response {
+  const { monitor } = t
   const latest = t.data.latest
   const ping = pingOf(latest)
   const now = Date.now()
@@ -243,9 +258,11 @@ export function appPage(env: Env, t: Target, monitor?: PingMonitor): Response {
   const body = `
     <nav class="crumbs" aria-label="Breadcrumb"><a href="/">All systems</a></nav>
     <div class="app-head">
-      <h1>${esc(t.id)}</h1>
+      <h1>${esc(t.label)}</h1>
       ${statusTag(t.status)}
+      ${t.hidden ? '<span class="note-tag">private</span>' : ''}
     </div>
+    ${monitor ? `<p class="app-host"><a href="https://${esc(hostOf(monitor.url))}/" rel="noreferrer">${esc(hostOf(monitor.url))}</a></p>` : ''}
     <p class="lead">${t.status === 'up'
       ? `Up${since ? ` for ${formatDuration(now - Date.parse(since))}` : ''}.`
       : `${problemLine(t)}${since && !problemLine(t).startsWith('No heartbeat') ? `, since ${timeTag(since)}` : ''}.`}
@@ -262,10 +279,10 @@ export function appPage(env: Env, t: Target, monitor?: PingMonitor): Response {
         <dl class="figures">${figures}</dl>
         <p class="faint small note">Degraded time counts as up. Hover a day for details.</p>
       </section>
-      ${ping ? latencyPanel(t.data, monitor?.maxLatencyMs) : heartbeatPanel(latest)}
+      ${ping ? latencyPanel(t.data, monitor?.maxLatencyMs) : heartbeatPanel(latest, signedIn)}
     </div>
 
-    ${monitor ? monitorPanel(monitor, t.state) : ''}
+    ${monitor && signedIn ? monitorPanel(monitor, t.state) : ''}
 
     <section class="panel" aria-labelledby="inc-h">
       <h2 id="inc-h" class="panel-title">Incidents</h2>
@@ -280,20 +297,21 @@ export function appPage(env: Env, t: Target, monitor?: PingMonitor): Response {
         </li>`).join('')}</ul>` : '<p class="faint small">No incidents in the last 90 days.</p>'}
     </section>
 
-    ${ping ? '' : `<div class="grid-2 sections">${renderSections(latest.payload)}</div>`}
+    ${ping || !signedIn ? '' : `<div class="grid-2 sections">${renderSections(latest.payload)}</div>`}
 
     <p class="api-links small">
       <a href="/api/${esc(t.id)}/status">Status as JSON</a>
       <a href="/api/${esc(t.id)}/history">History as JSON</a>
     </p>`
 
-  return page({ title: t.id, body, env, status: t.status, live: true })
+  return page({ title: t.label, body, env, status: t.status, live: true, signedIn })
 }
 
-export function missingAppPage(env: Env, appName: string): Response {
+export function missingAppPage(env: Env, appName: string, signedIn: boolean): Response {
   return page({
     title: appName,
     env,
+    signedIn,
     status_code: 404,
     body: `
       <nav class="crumbs" aria-label="Breadcrumb"><a href="/">All systems</a></nav>
@@ -302,13 +320,13 @@ export function missingAppPage(env: Env, appName: string): Response {
   })
 }
 
-function heartbeatPanel(latest: StoredHeartbeat): string {
+function heartbeatPanel(latest: StoredHeartbeat, signedIn: boolean): string {
   return `
     <section class="panel" aria-labelledby="hb-h">
       <h2 id="hb-h" class="panel-title">Last heartbeat</h2>
       <table class="kv">
         <tr><th scope="row">Received</th><td>${timeTag(latest.receivedAt)}</td></tr>
-        <tr><th scope="row">Source IP</th><td><code>${esc(latest.ip || 'unknown')}</code></td></tr>
+        ${signedIn ? `<tr><th scope="row">Source IP</th><td><code>${esc(latest.ip || 'unknown')}</code></td></tr>` : ''}
         ${latest.payload.timestamp ? `<tr><th scope="row">App clock</th><td>${timeTag(latest.payload.timestamp)}</td></tr>` : ''}
       </table>
     </section>`
@@ -483,12 +501,12 @@ export function adminPage(env: Env, channels: string[], sched: SchedulerStatus):
     <div class="summary">
       <div class="title-row">
         <h1>Admin</h1>
-        <form method="post" action="/admin/logout"><button class="btn btn-quiet btn-sm" type="submit">Log out</button></form>
+        <form method="post" action="/admin/logout"><button class="btn btn-quiet btn-sm" type="submit">Sign out</button></form>
       </div>
       <p class="muted">Monitors, heartbeat tokens and alerting.</p>
     </div>
     <nav class="tabs" aria-label="Admin sections">
-      <a href="#monitors">Monitors</a><a href="#tokens">Tokens</a><a href="#alerts">Alerts</a>
+      <a href="#monitors">Monitors</a><a href="#heartbeats">Heartbeats</a><a href="#alerts">Alerts</a>
     </nav>
 
     <section class="panel tab-panel" id="monitors" aria-labelledby="monitors-h">
@@ -496,7 +514,7 @@ export function adminPage(env: Env, channels: string[], sched: SchedulerStatus):
         <h2 id="monitors-h" class="panel-title">Ping monitors</h2>
         <button class="btn btn-quiet btn-sm" type="button" id="run-checks">Run checks now</button>
       </div>
-      <p class="muted small">The worker requests each URL every 5 minutes. A monitor counts as down after ${esc(env.CONFIRM_CHECKS || '2')} failed checks in a row. <span class="${lastRunLate && sched.lastRun ? 'late' : ''}">${lastRun}</span></p>
+      <p class="muted small" id="monitor-home">The worker requests each URL every 5 minutes. A monitor counts as down after ${esc(env.CONFIRM_CHECKS || '2')} failed checks in a row. Private ones show only when you are signed in. <span class="${lastRunLate && sched.lastRun ? 'late' : ''}">${lastRun}</span></p>
       <details class="disclosure" id="monitor-details">
         <summary><span id="monitor-form-title">Add a monitor</span><span class="faint small">Status code, text, JSON, response time and TLS checks</span></summary>
         <form id="monitor-form" class="form" novalidate>
@@ -520,8 +538,13 @@ export function adminPage(env: Env, channels: string[], sched: SchedulerStatus):
       <div id="monitor-list" class="rows-admin"><p class="faint small">Loading monitors…</p></div>
     </section>
 
-    <section class="panel tab-panel" id="tokens" aria-labelledby="tokens-h">
-      <h2 id="tokens-h" class="panel-title">Heartbeat tokens</h2>
+    <section class="panel tab-panel" id="heartbeats" aria-labelledby="apps-h">
+      <h2 id="apps-h" class="panel-title">Heartbeat apps</h2>
+      <p class="muted small">Apps that report in themselves. One counts as down after ${esc(env.STALE_THRESHOLD_MINUTES || '60')} minutes without a heartbeat. Private ones show only when you are signed in.</p>
+      <p class="form-msg" id="app-msg" role="status"></p>
+      <div id="app-list" class="rows-admin"><p class="faint small">Loading apps…</p></div>
+
+      <h2 id="tokens-h" class="panel-title sub-title">Tokens</h2>
       <p class="muted small">Apps send a token in the <code>X-Heartbeat-Secret</code> header. A token is shown once, when it is created.</p>
       <div id="token-list" class="rows-admin"><p class="faint small">Loading tokens…</p></div>
       <form id="token-form" class="form inline-form">
@@ -545,26 +568,25 @@ export function adminPage(env: Env, channels: string[], sched: SchedulerStatus):
       <div id="alert-log"><p class="faint small">Loading events…</p></div>
     </section>`
 
-  return page({ title: 'Admin', body, env, script: ADMIN_JS })
+  return page({ title: 'Admin', body, env, script: ADMIN_JS, signedIn: true, adminArea: true })
 }
 
 export function loginPage(env: Env, opts: { error?: boolean; next?: string; status?: number } = {}): Response {
   const body = `
     <div class="summary">
-      <h1>Admin</h1>
-      <p class="muted">Log in to manage monitors, heartbeat tokens and alerts.</p>
+      <h1>Sign in</h1>
     </div>
     <section class="panel login">
       <form class="login-form" method="post" action="/admin/login">
         <input type="text" name="username" value="admin" autocomplete="username" hidden>
         <input type="hidden" name="next" id="next" value="${esc(opts.next || '')}">
         <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required autofocus${opts.error ? ' aria-invalid="true" aria-describedby="login-error"' : ''}></label>
-        <button class="btn" type="submit">Log in</button>
+        <button class="btn" type="submit">Sign in</button>
       </form>
       ${opts.error ? '<p class="form-msg error" id="login-error" role="alert">Wrong password. Try again.</p>' : ''}
     </section>`
   const keepHash = `var n = document.getElementById('next'); if (!n.value) n.value = location.hash;`
-  return page({ title: 'Log in', body, env, script: keepHash, status_code: opts.status ?? 200 })
+  return page({ title: 'Sign in', body, env, script: keepHash, adminArea: true, status_code: opts.status ?? 200 })
 }
 
 // ─── Formatting ───────────────────────────────────────────────────
@@ -612,6 +634,9 @@ function titleCase(s: string): string {
 // ─── Assets ───────────────────────────────────────────────────────
 
 const CSS = `
+@font-face { font-family: "Instrument Serif"; font-style: normal; font-weight: 400; font-display: swap; src: url("/fonts/instrument-serif-regular.woff2") format("woff2"); }
+/* Local fallback scaled to Instrument Serif, so the swap doesn't shift the layout */
+@font-face { font-family: "Instrument Serif Fallback"; src: local("Times New Roman"), local("Times"), local("Liberation Serif"); size-adjust: 84.8%; ascent-override: 116.7%; descent-override: 36.6%; line-gap-override: 0%; }
 :root {
   color-scheme: dark;
   --bg: #0d100f; --s1: #151a18; --s2: #1d2321; --s3: #2a312e;
@@ -638,7 +663,7 @@ const CSS = `
 body { margin: 0; font-size: 0.9375rem; background: var(--bg); color: var(--ink); min-height: 100dvh; display: flex; flex-direction: column; }
 main { flex: 1; padding-block: 2rem 3rem; }
 h1, h2, h3, p { margin: 0; }
-h1 { font-size: 1.75rem; line-height: 1.2; font-weight: 650; letter-spacing: -0.015em; text-wrap: balance; }
+h1 { font: 400 2.5rem/1.1 "Instrument Serif", "Instrument Serif Fallback", ui-serif, Georgia, serif; letter-spacing: -0.005em; text-wrap: balance; }
 h3 { font-size: 1rem; font-weight: 600; }
 p { text-wrap: pretty; }
 a { color: inherit; text-decoration-color: color-mix(in oklab, currentColor 40%, transparent); text-underline-offset: 3px; }
@@ -652,15 +677,13 @@ code { font: 0.8125rem/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; 
 .small { font-size: 0.8125rem; }
 .skip { position: absolute; left: -999px; top: 0.5rem; background: var(--ink); color: var(--on-ink); padding: 0.5rem 0.75rem; border-radius: 6px; z-index: 10; }
 .skip:focus { left: 0.5rem; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .top-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 3.5rem; }
 .brand { display: flex; align-items: center; gap: 0.625rem; font-weight: 600; text-decoration: none; min-width: 0; }
 .brand span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mark { width: 1.625rem; height: 1.625rem; flex: none; }
-.mark rect { fill: var(--ink); }
-.mark path { fill: none; stroke: var(--bg); stroke-width: 2.75; stroke-linecap: round; stroke-linejoin: round; }
-.top-link { color: var(--muted); text-decoration: none; padding: 0.375rem 0.625rem; border-radius: 6px; }
-.top-link:hover { color: var(--ink); background: var(--s1); }
+.logo { width: 1.625rem; height: auto; flex: none; filter: invert(1); }
+@media (prefers-color-scheme: light) { .logo { filter: none; } }
 
 .summary { margin-bottom: 1.75rem; display: grid; gap: 0.5rem; }
 .summary .muted { max-width: 46rem; }
@@ -671,6 +694,7 @@ code { font: 0.8125rem/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; 
 .panel-head { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; margin-bottom: 0.875rem; flex-wrap: wrap; }
 .panel-title { font-size: 0.9375rem; font-weight: 600; }
 .panel > .panel-title { margin-bottom: 0.875rem; }
+.panel > .sub-title { margin-top: 2rem; padding-top: 1.25rem; border-top: 1px solid var(--s2); }
 .panel > .muted.small { margin: -0.375rem 0 1rem; max-width: 46rem; }
 .late { color: var(--down); }
 .title-row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
@@ -693,11 +717,13 @@ code { font: 0.8125rem/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; 
 .row:hover::before, .row:hover + .row::before { display: none; }
 .row-main { display: flex; align-items: baseline; gap: 0.75rem; min-width: 0; }
 .row-main .tag { width: 5.75rem; }
+.row-text { display: grid; min-width: 0; }
 .row-name { font-weight: 600; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.note-tag { display: inline-block; padding: 0 0.375rem; border-radius: 4px; background: var(--s2); color: var(--muted); font-size: 0.75rem; }
 .stretch::after { content: ""; position: absolute; inset: 0; border-radius: 8px; }
 .stretch:focus-visible { outline: none; }
 .stretch:focus-visible::after { outline: 2px solid var(--ink); outline-offset: -2px; }
-.row-kind { white-space: nowrap; }
+.row-kind { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-reason { grid-column: 1; padding-left: 6.5rem; font-size: 0.875rem; }
 .row-meta { grid-column: 2; grid-row: 1 / span 2; display: flex; align-items: center; gap: 1rem; }
 .pct { width: 4.25rem; text-align: right; font-size: 0.875rem; }
@@ -721,6 +747,7 @@ code { font: 0.8125rem/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; 
 .app-head { display: flex; align-items: baseline; gap: 1rem; flex-wrap: wrap; }
 .app-head h1 { overflow-wrap: anywhere; }
 .app-head .tag { font-size: 0.9375rem; }
+.app-host { margin-top: 0.25rem; font-size: 0.875rem; color: var(--muted); }
 .lead { margin: 0.5rem 0 1.75rem; font-size: 1rem; max-width: 46rem; }
 .grid-2 { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0 1rem; }
 @media (min-width: 52rem) { .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .sections { align-items: start; } }
@@ -799,6 +826,9 @@ code { font: 0.8125rem/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; 
 .admin-row + .admin-row { border-top: 1px solid var(--s2); }
 .admin-row:target { background: var(--s2); margin-inline: -0.75rem; padding-inline: 0.75rem; border-radius: 8px; }
 .admin-row .name { font-weight: 600; display: flex; gap: 0.6rem; align-items: baseline; flex-wrap: wrap; }
+.admin-row .name .dot { align-self: center; }
+.dot.none { background: var(--s3); }
+.rows-admin > .disclosure { margin: 0 0 0.75rem; }
 .admin-row .meta { color: var(--muted); font-size: 0.8125rem; overflow-wrap: anywhere; }
 .admin-row .row-actions { grid-column: 2; grid-row: 1 / span 3; display: flex; gap: 0.25rem; flex-wrap: wrap; justify-content: end; }
 .admin-row.editing { box-shadow: inset 3px 0 0 var(--ink); padding-left: 0.75rem; }
@@ -807,14 +837,14 @@ code { font: 0.8125rem/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; 
 @media (max-width: 47.99rem) {
   .wrap { padding-inline: 1rem; }
   main { padding-top: 1.25rem; }
-  h1 { font-size: 1.4rem; }
-  .row { grid-template-columns: minmax(0, 1fr) auto; }
-  .row-main { flex-wrap: wrap; gap: 0.125rem 0.75rem; }
+  h1 { font-size: 2rem; }
+  .row-main { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 0 0.625rem; }
   .row-main .tag { width: auto; }
-  .row-kind { flex-basis: 100%; }
   .row-reason { padding-left: 0; grid-column: 1 / -1; }
-  .bars.compact, .seen { display: none; }
-  .row-meta { grid-row: 1; align-self: start; }
+  .row-meta { display: contents; }
+  .row-meta .pct { grid-column: 2; grid-row: 1; align-self: start; width: auto; }
+  .bars.compact { grid-column: 1 / -1; width: 100%; height: 1rem; margin-top: 0.375rem; }
+  .seen { display: none; }
   .event { grid-template-columns: auto minmax(0, 1fr); }
   .event > time { grid-column: 2; }
   .admin-row { grid-template-columns: minmax(0, 1fr); }
@@ -871,12 +901,25 @@ const ADMIN_JS = `
   }
   function setMsg(el, text, isError) { el.textContent = text || ''; el.className = 'form-msg' + (isError ? ' error' : ''); }
   function failTo(id) { return function (err) { setMsg($(id), err.message + '. Try again.', true); }; }
+  var LABELS = { up: 'Up', degraded: 'Degraded', down: 'Down' };
+  function statusDot(s) { return '<span class="dot ' + (s || 'none') + '" aria-hidden="true"></span><span class="sr">' + (LABELS[s] || 'Not checked yet') + ': </span>'; }
+  function host(url) { try { return new URL(url).host; } catch (e) { return url; } }
+  // Private apps and monitors show only to signed-in viewers
+  function setPrivate(btn, id, name, makePrivate, msgId, reload) {
+    btn.disabled = true;
+    return api('PUT', '/admin/api/visibility/' + id, { private: makePrivate })
+      .then(function () { setMsg($(msgId), (makePrivate ? 'Hid ' + name + ' from the public page.' : 'Showing ' + name + ' on the public page.')); return reload(); })
+      .catch(function (err) { btn.disabled = false; failTo(msgId)(err); });
+  }
+  function visibilityButton(x, name) {
+    return '<button class="btn btn-quiet btn-sm" data-act="visibility" data-id="' + esc(x.id) + '" aria-label="' + (x.private ? 'Show ' : 'Hide ') + name + (x.private ? ' on' : ' from') + ' the public page">' + (x.private ? 'Make public' : 'Make private') + '</button>';
+  }
 
   // ── Tabs: one section at a time, chosen by the URL hash ──
   var panels = document.querySelectorAll('.tab-panel');
   function showTab() {
     var hash = location.hash.slice(1);
-    var active = /^monitor-/.test(hash) ? 'monitors' : hash;
+    var active = /^monitor-/.test(hash) ? 'monitors' : hash === 'tokens' ? 'heartbeats' : hash;
     if (!document.getElementById(active) || !$(active).classList.contains('tab-panel')) active = 'monitors';
     panels.forEach(function (p) { p.hidden = p.id !== active; });
     document.querySelectorAll('.tabs a').forEach(function (a) { a.setAttribute('aria-current', String(a.getAttribute('href') === '#' + active)); });
@@ -889,9 +932,10 @@ const ADMIN_JS = `
   var editing = null;
   var form = $('monitor-form');
   var details = $('monitor-details');
+  var formHome = $('monitor-home');
 
   function rules(m) {
-    var r = ['Expects ' + m.expectedStatus];
+    var r = ['expects ' + m.expectedStatus];
     if (m.contentMatch) r.push('body contains “' + esc(m.contentMatch) + '”');
     if (m.jsonPath) r.push(esc(m.jsonPath) + (m.jsonExpect ? ' = ' + esc(m.jsonExpect) : ' exists'));
     if (m.maxLatencyMs) r.push('degraded above ' + m.maxLatencyMs + ' ms');
@@ -899,21 +943,26 @@ const ADMIN_JS = `
     return r.join(', ');
   }
 
+  // The add/edit form sits above the list, or right under the monitor being edited
   function renderMonitors() {
     var list = $('monitor-list');
+    formHome.after(details);
     if (!monitors.length) { list.innerHTML = '<p class="faint small">No monitors yet. Add the first one above.</p>'; return; }
     list.innerHTML = monitors.map(function (m) {
       var n = esc(m.name);
       return '<div class="admin-row' + (editing === m.id ? ' editing' : '') + '" id="monitor-' + esc(m.id) + '">'
-        + '<div class="name"><a href="/' + esc(m.id) + '">' + n + '</a>' + (m.enabled ? '' : '<span class="paused">Paused</span>') + '</div>'
-        + '<div class="meta">' + esc(m.url) + '</div>'
-        + '<div class="meta">' + rules(m) + '</div>'
+        + '<div class="name">' + statusDot(m.status) + '<a href="/' + esc(m.id) + '">' + n + '</a>'
+        + (m.enabled ? '' : '<span class="note-tag">paused</span>') + (m.private ? '<span class="note-tag">private</span>' : '') + '</div>'
+        + '<div class="meta">' + esc(host(m.url)) + ', ' + rules(m) + '</div>'
         + '<div class="row-actions">'
         + '<button class="btn btn-quiet btn-sm" data-act="edit" data-id="' + esc(m.id) + '" aria-label="Edit ' + n + '">Edit</button>'
         + '<button class="btn btn-quiet btn-sm" data-act="toggle" data-id="' + esc(m.id) + '" aria-label="' + (m.enabled ? 'Pause ' : 'Resume ') + n + '">' + (m.enabled ? 'Pause' : 'Resume') + '</button>'
+        + visibilityButton(m, n)
         + '<button class="btn btn-danger btn-sm" data-act="delete" data-id="' + esc(m.id) + '" aria-label="Delete ' + n + '">Delete</button>'
         + '</div></div>';
     }).join('');
+    var row = editing && $('monitor-' + editing);
+    if (row) row.after(details);
   }
 
   function loadMonitors() {
@@ -946,7 +995,7 @@ const ADMIN_JS = `
     details.open = true;
     renderMonitors();
     var reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    details.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+    details.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'nearest' });
     form.elements.url.focus({ preventScroll: true });
   }
 
@@ -957,6 +1006,7 @@ const ADMIN_JS = `
     if (!m) return;
     setMsg($('monitor-msg'), '');
     if (btn.dataset.act === 'edit') startEdit(m);
+    if (btn.dataset.act === 'visibility') setPrivate(btn, m.id, m.name, !m.private, 'monitor-msg', loadMonitors);
     if (btn.dataset.act === 'toggle') {
       btn.disabled = true;
       api('PUT', '/admin/api/monitors/' + m.id, { enabled: !m.enabled })
@@ -1011,6 +1061,27 @@ const ADMIN_JS = `
       return loadAlerts();
     }).catch(failTo('monitor-msg'))
       .finally(function () { btn.disabled = false; btn.textContent = 'Run checks now'; });
+  });
+
+  // ── Heartbeat apps ──
+  var apps = [];
+  function loadApps() {
+    return api('GET', '/admin/api/apps').then(function (d) {
+      apps = d.apps || [];
+      $('app-list').innerHTML = apps.length ? apps.map(function (a) {
+        var n = esc(a.id);
+        return '<div class="admin-row"><div class="name">' + statusDot(a.status) + '<a href="/' + n + '">' + n + '</a>'
+          + (a.private ? '<span class="note-tag">private</span>' : '') + '</div>'
+          + '<div class="meta">' + (a.receivedAt ? 'Last heartbeat ' + window.when(a.receivedAt) : 'No heartbeat yet') + '</div>'
+          + '<div class="row-actions">' + visibilityButton(a, n) + '</div></div>';
+      }).join('') : '<p class="faint small">No app has sent a heartbeat yet.</p>';
+    }).catch(failTo('app-msg'));
+  }
+
+  $('app-list').addEventListener('click', function (e) {
+    var btn = e.target.closest('button[data-act="visibility"]');
+    var a = btn && apps.find(function (x) { return x.id === btn.dataset.id; });
+    if (a) setPrivate(btn, a.id, a.id, !a.private, 'app-msg', loadApps);
   });
 
   // ── Tokens ──
@@ -1086,6 +1157,7 @@ const ADMIN_JS = `
     var m = target && monitors.find(function (x) { return x.id === target[1]; });
     if (m) startEdit(m);
   });
+  loadApps();
   loadTokens();
   loadAlerts();
 })();

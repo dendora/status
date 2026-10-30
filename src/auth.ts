@@ -3,7 +3,9 @@
  *
  * Browsers log in on the /admin page and get a signed session cookie
  * (HttpOnly, SameSite=Strict, 30 days). The signature is keyed with
- * ADMIN_PASSWORD, so changing the password ends every session.
+ * ADMIN_PASSWORD, so changing the password ends every session. The cookie
+ * covers the whole site, so public pages can show private details (source IP,
+ * heartbeat payload, monitor settings) to a signed-in viewer.
  *
  * No HTTP Basic auth: browsers cache Basic credentials until they close and
  * resend them, so logging out would not log out.
@@ -37,11 +39,16 @@ export async function passwordMatches(password: string, env: Env): Promise<boole
 export async function sessionCookie(env: Env): Promise<string> {
   const exp = Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000
   const value = `${exp}.${await sign(String(exp), env)}`
-  return `${COOKIE}=${value}; Path=/admin; Max-Age=${SESSION_DAYS * 24 * 60 * 60}; HttpOnly; Secure; SameSite=Strict`
+  return `${COOKIE}=${value}; Path=/; Max-Age=${SESSION_DAYS * 24 * 60 * 60}; HttpOnly; Secure; SameSite=Strict`
 }
 
-export function clearedCookie(): string {
-  return `${COOKIE}=; Path=/admin; Max-Age=0; HttpOnly; Secure; SameSite=Strict`
+/** Clears the session; /admin is the path older sessions were issued for */
+export function clearedCookies(): string[] {
+  return ['/', '/admin'].map((path) => `${COOKIE}=; Path=${path}; Max-Age=0; HttpOnly; Secure; SameSite=Strict`)
+}
+
+export async function sha256Hex(s: string): Promise<string> {
+  return [...new Uint8Array(await sha256(s))].map((b) => b.toString(16).padStart(2, '0')).join('')
 }
 
 async function sessionOk(request: Request, env: Env): Promise<boolean> {

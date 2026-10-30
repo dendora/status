@@ -25,9 +25,11 @@
  */
 
 import faviconSvg from '../public/favicon.svg'
+import serifFont from '../public/fonts/instrument-serif-regular.woff2'
+import logoSvg from '../public/logo.svg'
 import { configuredChannels, dispatchAlert, getAlertLog } from './alerts'
-import { clearedCookie, isAdmin, passwordMatches, sameOrigin, sessionCookie } from './auth'
-import { getApps, getMonitorIndex, runChecks, target } from './checks'
+import { clearedCookies, isAdmin, passwordMatches, sameOrigin, sessionCookie, sha256Hex } from './auth'
+import { getApps, getMonitorIndex, getPrivateIds, runChecks, target } from './checks'
 import { scheduler } from './scheduler'
 import { appendRecord, getState, int, kvKeys } from './status'
 import type { AppData, Env, HeartbeatPayload, PingMonitor, StoredHeartbeat, TokenEntry, TokenIndexEntry } from './types'
@@ -138,6 +140,13 @@ export default {
     if (path === '/favicon.ico') {
       return Response.redirect(new URL('/favicon.svg', url).toString(), 301)
     }
+    // Dendora D mark and the headline font (Instrument Serif, OFL), as on dendora.hu
+    if (path === '/logo.svg') {
+      return new Response(logoSvg, { headers: { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=86400' } })
+    }
+    if (path === '/fonts/instrument-serif-regular.woff2') {
+      return new Response(serifFont, { headers: { 'Content-Type': 'font/woff2', 'Cache-Control': 'public, max-age=31536000, immutable' } })
+    }
 
     // Reject common scanner/bot probes immediately
     if (SCANNER_PATTERN.test(path)) {
@@ -160,12 +169,12 @@ export default {
 
     if (path === '/' || path === '') {
       ctx.waitUntil(scheduler(env).ensure())
-      return handleDashboard(env)
+      return handleDashboard(request, env)
     }
 
     const appMatch = path.match(/^\/([a-z0-9][a-z0-9-]*)\/?$/)
     if (appMatch) {
-      return handleAppPage(env, appMatch[1])
+      return handleAppPage(request, env, appMatch[1])
     }
 
     return new Response(null, { status: 404 })
@@ -192,13 +201,17 @@ async function handleApi(request: Request, env: Env, path: string): Promise<Resp
   // GET /api/:app/status
   const statusMatch = path.match(/^\/api\/([a-z0-9][a-z0-9-]*)\/status\/?$/)
   if (statusMatch && request.method === 'GET') {
-    return handleStatus(env, statusMatch[1])
+    const admin = await isAdmin(request, env)
+    if (!admin && (await getPrivateIds(env)).has(statusMatch[1])) return json({ error: 'No heartbeat received', app: statusMatch[1] }, 404)
+    return handleStatus(env, statusMatch[1], admin)
   }
 
   // GET /api/:app/history
   const historyMatch = path.match(/^\/api\/([a-z0-9][a-z0-9-]*)\/history\/?$/)
   if (historyMatch && request.method === 'GET') {
-    return handleHistory(env, historyMatch[1])
+    const admin = await isAdmin(request, env)
+    if (!admin && (await getPrivateIds(env)).has(historyMatch[1])) return json({ error: 'No heartbeat received', app: historyMatch[1] }, 404)
+    return handleHistory(env, historyMatch[1], admin)
   }
 
   // POST /api/verify — verify a token is valid
@@ -208,8 +221,8 @@ async function handleApi(request: Request, env: Env, path: string): Promise<Resp
 
   // GET /api/apps
   if (path === '/api/apps' && request.method === 'GET') {
-    const apps = await getApps(env)
-    return json({ apps })
+    const [apps, hidden, admin] = await Promise.all([getApps(env), getPrivateIds(env), isAdmin(request, env)])
+    return json({ apps: admin ? apps : apps.filter((id) => !hidden.has(id)) })
   }
 
   return json({ error: 'Not found' }, 404)
@@ -288,7 +301,7 @@ async function handleHeartbeat(request: Request, env: Env, appName: string): Pro
   return json({ ok: true, receivedAt: now, tokenName })
 }
 
-async function handleStatus(env: Env, appName: string): Promise<Response> {
+async function handleStatus(env: Env, appName: string, admin: boolean): Promise<Response> {
   const raw = await env.HEARTBEAT_KV.get(kvKeys.app(appName))
   if (!raw) {
     return json({ error: 'No heartbeat received', app: appName }, 404)
@@ -313,7 +326,7 @@ async function handleStatus(env: Env, appName: string): Promise<Response> {
 
   // Include last auth failure info if status is stale (helps debug secret issues)
   let lastAuthFailure = null
-  if (isStale) {
+  if (isStale && admin) {
     const failureData = await env.HEARTBEAT_KV.get(kvKeys.authFailure(appName))
     if (failureData) {
       lastAuthFailure = JSON.parse(failureData)
@@ -326,18 +339,24 @@ async function handleStatus(env: Env, appName: string): Promise<Response> {
     isStale,
     ...(isPing ? { type: 'ping' } : {}),
     ...(lastAuthFailure ? { lastAuthFailure } : {}),
-    ...stored,
+    ...(admin ? stored : publicView(stored)),
   })
 }
 
-async function handleHistory(env: Env, appName: string): Promise<Response> {
+/** What anyone may see of a heartbeat: the check result, not the app's payload or source IP */
+function publicView(stored: StoredHeartbeat): { receivedAt: string; payload: Record<string, unknown> } {
+  const { monitor } = stored.payload as Record<string, unknown>
+  return { receivedAt: stored.receivedAt, payload: monitor ? { monitor } : {} }
+}
+
+async function handleHistory(env: Env, appName: string, admin: boolean): Promise<Response> {
   const raw = await env.HEARTBEAT_KV.get(kvKeys.app(appName))
   if (!raw) {
     return json({ error: 'No heartbeat received', app: appName }, 404)
   }
 
   const appData: AppData = JSON.parse(raw)
-  const entries = [...appData.history].reverse()
+  const entries = [...appData.history].reverse().map((e) => (admin ? e : publicView(e)))
 
   return json({ app: appName, count: entries.length, entries })
 }
@@ -366,7 +385,9 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
   // POST /admin/logout
   if (path === '/admin/logout' && request.method === 'POST') {
     if (!sameOrigin(request)) return json({ error: 'Forbidden' }, 403)
-    return new Response(null, { status: 303, headers: { Location: '/admin', 'Set-Cookie': clearedCookie() } })
+    const headers = new Headers({ Location: '/admin' })
+    for (const cookie of clearedCookies()) headers.append('Set-Cookie', cookie)
+    return new Response(null, { status: 303, headers })
   }
 
   // Admin API — all require auth
@@ -380,8 +401,10 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
 
     // GET /admin/api/tokens
     if (path === '/admin/api/tokens' && request.method === 'GET') {
+      // The full token is only ever shown once, on creation; rows are addressed by its hash
       const index = await getTokenIndex(env)
-      return json({ tokens: index })
+      const tokens = await Promise.all(index.map(async (t) => ({ ...t, id: await sha256Hex(t.id) })))
+      return json({ tokens })
     }
 
     // POST /admin/api/tokens — create a token
@@ -405,23 +428,48 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
     // DELETE /admin/api/tokens/:id
     const deleteMatch = path.match(/^\/admin\/api\/tokens\/(.+)$/)
     if (deleteMatch && request.method === 'DELETE') {
-      const tokenId = decodeURIComponent(deleteMatch[1])
-
-      await env.HEARTBEAT_KV.delete(kvKeys.token(tokenId))
-
+      const hash = decodeURIComponent(deleteMatch[1])
       const index = await getTokenIndex(env)
-      const filtered = index.filter((t) => t.id !== tokenId)
-      await saveTokenIndex(env, filtered)
+      const hashes = await Promise.all(index.map((t) => sha256Hex(t.id)))
+      const entry = index[hashes.indexOf(hash)]
+      if (!entry) return json({ error: 'Token not found' }, 404)
 
-      return json({ ok: true, deleted: tokenId })
+      await env.HEARTBEAT_KV.delete(kvKeys.token(entry.id))
+      await saveTokenIndex(env, index.filter((t) => t !== entry))
+
+      return json({ ok: true, deleted: entry.name })
     }
 
     // ─── Monitor CRUD ───────────────────────────────────────────
 
     // GET /admin/api/monitors
     if (path === '/admin/api/monitors' && request.method === 'GET') {
-      const monitors = await getMonitorIndex(env)
+      const [index, hidden] = await Promise.all([getMonitorIndex(env), getPrivateIds(env)])
+      const monitors = await Promise.all(index.map(async (m) => ({ ...m, status: (await getState(env, m.id))?.status ?? null, private: hidden.has(m.id) })))
       return json({ monitors })
+    }
+
+    // GET /admin/api/apps — heartbeat apps (everything that is not a ping monitor)
+    if (path === '/admin/api/apps' && request.method === 'GET') {
+      const [ids, monitors, hidden] = await Promise.all([getApps(env), getMonitorIndex(env), getPrivateIds(env)])
+      const apps = await Promise.all(ids.filter((id) => !monitors.some((m) => m.id === id)).map(async (id) => {
+        const [raw, state] = await Promise.all([env.HEARTBEAT_KV.get(kvKeys.app(id)), getState(env, id)])
+        const latest = raw ? (JSON.parse(raw) as AppData).latest : null
+        return { id, receivedAt: latest?.receivedAt ?? null, status: state?.status ?? null, private: hidden.has(id) }
+      }))
+      return json({ apps })
+    }
+
+    // PUT /admin/api/visibility/:id — {"private": true} shows the app or monitor only to signed-in viewers
+    const visibilityMatch = path.match(/^\/admin\/api\/visibility\/([a-z0-9][a-z0-9-]*)$/)
+    if (visibilityMatch && request.method === 'PUT') {
+      const id = visibilityMatch[1]
+      const body = await request.json() as { private?: boolean }
+      const hidden = await getPrivateIds(env)
+      if (body.private) hidden.add(id)
+      else hidden.delete(id)
+      await env.HEARTBEAT_KV.put(kvKeys.privateIds, JSON.stringify([...hidden].sort()))
+      return json({ id, private: hidden.has(id) })
     }
 
     // POST /admin/api/monitors — create a ping monitor
@@ -491,9 +539,11 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
       if (filtered.length === monitors.length) return json({ error: 'Monitor not found' }, 404)
 
       await saveMonitorIndex(env, filtered)
-      // Also clean up stored checks and status for this monitor
+      // Also clean up stored checks, status and visibility for this monitor
       await env.HEARTBEAT_KV.delete(kvKeys.app(monitorId))
       await env.HEARTBEAT_KV.delete(kvKeys.state(monitorId))
+      const hidden = await getPrivateIds(env)
+      if (hidden.delete(monitorId)) await env.HEARTBEAT_KV.put(kvKeys.privateIds, JSON.stringify([...hidden]))
       return json({ ok: true, deleted: monitorId })
     }
 
@@ -532,25 +582,29 @@ async function handleAdmin(request: Request, env: Env, path: string): Promise<Re
 
 // ─── HTML pages ───────────────────────────────────────────────────
 
-async function handleDashboard(env: Env): Promise<Response> {
-  const [apps, alerts, monitors] = await Promise.all([getApps(env), getAlertLog(env), getMonitorIndex(env)])
-  const paused = new Set(monitors.filter((m) => !m.enabled).map((m) => m.id))
-  const targets = await Promise.all(apps.map(async (id) => {
+async function handleDashboard(request: Request, env: Env): Promise<Response> {
+  const [apps, alerts, monitors, hidden, signedIn] = await Promise.all([
+    getApps(env), getAlertLog(env), getMonitorIndex(env), getPrivateIds(env), isAdmin(request, env),
+  ])
+  const visible = (id: string) => signedIn || !hidden.has(id)
+  const targets = await Promise.all(apps.filter(visible).map(async (id) => {
     const [raw, state] = await Promise.all([env.HEARTBEAT_KV.get(kvKeys.app(id)), getState(env, id)])
-    return raw ? toTarget(id, JSON.parse(raw), state, env, paused.has(id)) : null
+    return raw ? toTarget(id, JSON.parse(raw), state, env, monitors.find((m) => m.id === id), hidden.has(id)) : null
   }))
-  return dashboardPage(env, targets.filter((t) => t !== null), alerts)
+  return dashboardPage(env, targets.filter((t) => t !== null), alerts.filter((a) => visible(a.target.id)), signedIn)
 }
 
-async function handleAppPage(env: Env, appName: string): Promise<Response> {
-  const [raw, state, monitors] = await Promise.all([
+async function handleAppPage(request: Request, env: Env, appName: string): Promise<Response> {
+  const [raw, state, monitors, hidden, signedIn] = await Promise.all([
     env.HEARTBEAT_KV.get(kvKeys.app(appName)),
     getState(env, appName),
     getMonitorIndex(env),
+    getPrivateIds(env),
+    isAdmin(request, env),
   ])
-  if (!raw) return missingAppPage(env, appName)
+  if (!raw || (hidden.has(appName) && !signedIn)) return missingAppPage(env, appName, signedIn)
   const monitor = monitors.find((m) => m.id === appName)
-  return appPage(env, toTarget(appName, JSON.parse(raw), state, env, monitor ? !monitor.enabled : false), monitor)
+  return appPage(env, toTarget(appName, JSON.parse(raw), state, env, monitor, hidden.has(appName)), signedIn)
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────

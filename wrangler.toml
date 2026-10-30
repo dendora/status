@@ -13,10 +13,16 @@ enabled = true
 binding = "HEARTBEAT_KV"
 id = "ecb031f15d0d4ac0ba386e866e98b536"
 
-# public/favicon.svg is bundled as text and served by the worker
+# public/favicon.svg and logo.svg are bundled as text and served by the worker
 [[rules]]
 type = "Text"
 globs = ["**/*.svg"]
+fallthrough = true
+
+# The headline font, bundled as binary
+[[rules]]
+type = "Data"
+globs = ["**/*.woff2"]
 fallthrough = true
 
 [define]
@@ -32,7 +38,7 @@ HISTORY_TTL_HOURS = "24"         # Keep last 24h of history per app
 CONFIRM_CHECKS = "2"             # Failed checks in a row before a monitor counts as down
 SSL_WARN_DAYS = "14"             # Monitors with TLS checks turn degraded this close to expiry
 PUBLIC_URL = "https://status.dendora.hu"  # Used for links in alerts
-DASHBOARD_TITLE = "Dendora Status Dashboard"
+DASHBOARD_TITLE = "Dendora status"
 FOOTER_TEXT = "© 2026 Dendora"
 FOOTER_URL  = "https://dendora.hu"
 

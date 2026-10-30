@@ -3,8 +3,8 @@
  *
  * The cron calls `dispatchAlert()` whenever an app or monitor changes its
  * confirmed status. Every event is logged (KV + `wrangler tail`) and handed
- * to each configured channel. No channels ship yet: to add Telegram, a
- * webhook or email, implement `AlertChannel` and return it from
+ * to each configured channel. Telegram ships (set
+ * `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`); to add a webhook or email, implement `AlertChannel` and return it from
  * `configuredChannels()` when its secrets are set.
  */
 
@@ -46,11 +46,38 @@ export interface AlertLogEntry extends AlertEvent {
 const LOG_KEY = 'alerts:log'
 const LOG_LIMIT = 100
 
-export function configuredChannels(_env: Env): AlertChannel[] {
+export function configuredChannels(env: Env): AlertChannel[] {
   const channels: AlertChannel[] = []
-  // Example, once implemented:
-  // if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) channels.push(telegramChannel(env))
+  if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) channels.push(telegramChannel(env.TELEGRAM_BOT_TOKEN, env.TELEGRAM_CHAT_ID))
   return channels
+}
+
+const ICONS: Record<AlertEvent['kind'], string> = { down: '🔴', degraded: '🟠', recovered: '🟢', test: '🧪' }
+
+export function formatTelegramMessage(e: AlertEvent): string {
+  const lines = [
+    `${ICONS[e.kind]} ${e.target.name}: ${e.previous} → ${e.status}`,
+    ...(e.reason ? [e.reason] : []),
+    e.at,
+    ...(e.target.pageUrl ? [e.target.pageUrl] : []),
+  ]
+  return lines.join('\n')
+}
+
+function telegramChannel(token: string, chatId: string): AlertChannel {
+  return {
+    name: 'Telegram',
+    async send(event) {
+      const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chat_id: chatId, text: formatTelegramMessage(event), disable_web_page_preview: true }),
+        signal: AbortSignal.timeout(10_000),
+      })
+      // Thrown errors are recorded per channel by dispatchAlert(); keep the token out of them.
+      if (!res.ok) throw new Error(`Telegram HTTP ${res.status}: ${(await res.text()).slice(0, 150)}`)
+    },
+  }
 }
 
 export async function dispatchAlert(env: Env, event: AlertEvent): Promise<AlertLogEntry> {

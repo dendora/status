@@ -46,6 +46,8 @@ Secrets (set via `wrangler secret put`):
 | Secret | Description |
 |---|---|
 | `ADMIN_PASSWORD` | Password for the admin page at `/admin`. Changing it logs every session out |
+| `TELEGRAM_BOT_TOKEN` | Optional. Bot token from @BotFather: `wrangler secret put TELEGRAM_BOT_TOKEN` |
+| `TELEGRAM_CHAT_ID` | Optional. Chat, group or channel id the bot posts to: `wrangler secret put TELEGRAM_CHAT_ID`. Telegram alerts are on only when both are set |
 
 ## Token Management
 
@@ -67,7 +69,7 @@ Every 5 minutes the worker checks each ping monitor and evaluates every heartbea
 - **Missed checks:** a monitor whose last result is older than 15 minutes shows as down ("scheduled checks may not be running"), so a stopped cron is visible on the dashboard. Paused monitors keep their last result. "Run checks now" on the admin page (`POST /admin/api/run-checks`) runs one round of checks by hand.
 - **Confirmation:** a monitor goes down only after `CONFIRM_CHECKS` failed checks in a row and recovers after one good check. Heartbeat apps change status as soon as the threshold passes.
 - **Uptime:** each status change opens or closes an incident (kept 90 days) under `state:<app>`. The dashboard shows 30 daily bars and 30-day uptime; app pages add 24-hour and 7-day figures, response times and incidents. State is written only when it changes, to keep KV writes low.
-- **Alerts:** every status change goes through `dispatchAlert()` in `src/alerts.ts`. It is logged to `alerts:log` (shown on the dashboard and admin page) and to `wrangler tail`. No delivery channels ship yet. To add one (Telegram, a webhook, email), implement `AlertChannel` and return it from `configuredChannels()` when its secrets are set. "Send a test event" on the admin page runs the whole pipeline.
+- **Alerts:** every status change goes through `dispatchAlert()` in `src/alerts.ts`. It is logged to `alerts:log` (shown on the dashboard and admin page) and to `wrangler tail`. Telegram is the one delivery channel (see Secrets); a failed send is recorded in the log entry's `delivered` list. To add another (a webhook, email), implement `AlertChannel` and return it from `configuredChannels()` when its secrets are set. "Send a test event" on the admin page runs the whole pipeline.
 
 ## Local development
 

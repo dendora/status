@@ -2,6 +2,8 @@ export interface Env {
   HEARTBEAT_KV: KVNamespace
   SCHEDULER: DurableObjectNamespace<import('./scheduler').Scheduler>
   ADMIN_PASSWORD: string
+  TELEGRAM_BOT_TOKEN?: string
+  TELEGRAM_CHAT_ID?: string
   MAX_HISTORY?: string
   STALE_THRESHOLD_MINUTES?: string
   WRITE_THROTTLE_SECONDS?: string

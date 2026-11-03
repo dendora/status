@@ -33,7 +33,7 @@ Set these in `wrangler.toml` under `[vars]`:
 |---|---|---|
 | `MAX_HISTORY` | `50` | Max history entries to return |
 | `STALE_THRESHOLD_MINUTES` | `60` | Minutes without a heartbeat before an app counts as down |
-| `WRITE_THROTTLE_SECONDS` | `600` | Minimum interval between stored heartbeats per app |
+| `WRITE_THROTTLE_SECONDS` | `600` (deployed: `240`, keep well below the stale threshold) | Minimum interval between stored heartbeats per app |
 | `HISTORY_TTL_HOURS` | `24` | How long raw heartbeat and check history is kept |
 | `CONFIRM_CHECKS` | `2` | Failed ping checks in a row before a monitor counts as down |
 | `SSL_WARN_DAYS` | `14` | Monitors with TLS checks turn degraded this close to certificate expiry |

@@ -33,7 +33,7 @@ DEPLOY_TIMESTAMP = "'unknown'"
 [vars]
 MAX_HISTORY = "50"
 STALE_THRESHOLD_MINUTES = "15"
-WRITE_THROTTLE_SECONDS = "600"   # Min interval between KV writes per app (10m). Increase for more apps.
+WRITE_THROTTLE_SECONDS = "240"   # Min interval between KV writes per app (4m). Must stay well below STALE_THRESHOLD_MINUTES, or 5-min senders look stale.
 HISTORY_TTL_HOURS = "24"         # Keep last 24h of history per app
 CONFIRM_CHECKS = "2"             # Failed checks in a row before a monitor counts as down
 SSL_WARN_DAYS = "14"             # Monitors with TLS checks turn degraded this close to expiry

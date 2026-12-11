@@ -53,7 +53,7 @@ Secrets (set via `wrangler secret put`):
 
 Tokens are managed on the admin page at `/admin` (the "Sign in" button in the header), under Heartbeats. Sign in with `ADMIN_PASSWORD`; the session lasts 30 days.
 
-- Create tokens with a label (e.g. "foundrypulse", "dendora-web")
+- Create tokens with a label (e.g. "my-app", "website")
 - Each token is shown once on creation — copy it immediately. The admin API never returns it again; rows are addressed by the token's SHA-256
 - Delete tokens anytime; apps using deleted tokens will get 401
 - Tokens are stored in KV — no redeploy needed to add/remove
@@ -222,4 +222,4 @@ setInterval(sendHeartbeat, 30 * 60 * 1000)
 
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).

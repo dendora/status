@@ -548,7 +548,7 @@ export function adminPage(env: Env, channels: string[], sched: SchedulerStatus):
       <p class="muted small">Apps send a token in the <code>X-Heartbeat-Secret</code> header. A token is shown once, when it is created.</p>
       <div id="token-list" class="rows-admin"><p class="faint small">Loading tokens…</p></div>
       <form id="token-form" class="form inline-form">
-        <label class="field grow"><span>Token name</span><input name="name" required autocomplete="off" placeholder="foundrypulse…" spellcheck="false"></label>
+        <label class="field grow"><span>Token name</span><input name="name" required autocomplete="off" placeholder="my-app…" spellcheck="false"></label>
         <button class="btn" type="submit" id="token-submit">Create token</button>
       </form>
       <p class="form-msg" id="token-msg" role="status"></p>
